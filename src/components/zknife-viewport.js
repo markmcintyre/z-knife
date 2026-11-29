@@ -189,7 +189,7 @@ export class ZKnifeViewport extends HTMLElement {
     }
   }
 
-  setSourceMesh(chunks, bounds, { frame = true } = {}) {
+  setSourceMesh(chunks, bounds, { frame = true, modelTransform = null } = {}) {
     this.setPieceSelection(null, { immediate: true });
     this.focusRenderer.invalidate();
     this.clearGroup(this.meshGroup);
@@ -204,7 +204,13 @@ export class ZKnifeViewport extends HTMLElement {
       geometry.computeBoundingBox();
       geometry.computeBoundingSphere();
       const material = new THREE.MeshStandardMaterial({ color: 0x8aa4c8, roughness: 0.58, metalness: 0.05, flatShading: true });
-      this.meshGroup.add(new THREE.Mesh(geometry, material));
+      const displayMesh = new THREE.Mesh(geometry, material);
+      if (modelTransform) {
+        const { scaleX, scaleY, centerX, centerY } = modelTransform;
+        displayMesh.scale.set(scaleX, scaleY, 1);
+        displayMesh.position.set(centerX * (1 - scaleX), centerY * (1 - scaleY), 0);
+      }
+      this.meshGroup.add(displayMesh);
     }
     this.emptyState.hidden = true;
     if (frame) this.frameBounds(bounds);

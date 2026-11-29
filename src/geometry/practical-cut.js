@@ -16,7 +16,7 @@ const fail = (code, message, details = {}) => { throw new GeometryError(code, me
 
 /** One operation-private streaming transaction; publication happens only after
  * local seams and any requested exhaustive diagnostics succeed. */
-export async function runDirectCut({ file, spec, resourceBudget, sessionId = crypto.randomUUID(), operationId = crypto.randomUUID(), signal, onProgress, diagnostics = false, profile = false, batchTriangles, classifier = 'auto', gpuBufferSets = 1 }) {
+export async function runDirectCut({ file, spec, modelTransform, resourceBudget, sessionId = crypto.randomUUID(), operationId = crypto.randomUUID(), signal, onProgress, diagnostics = false, profile = false, batchTriangles, classifier = 'auto', gpuBufferSets = 1 }) {
   const started = performance.now(), timing = {}, ledger = new ResourceLedger({ budget:resourceBudget }), profiler = profile ? createPracticalProfile() : null;
   let workspace, writer, index, splitter, caps, gpu, closed = false, finishedWriter = false, published = false, lastProfile = -Infinity;
   const batchKey = Symbol('practical-cut-batch');
@@ -35,6 +35,13 @@ export async function runDirectCut({ file, spec, resourceBudget, sessionId = cry
     if (!(file instanceof Blob) || !file.size) fail('INVALID_STL', 'An STL or OBJ file is required');
     if (!['cpu','webgpu','auto'].includes(classifier)) fail('RESOURCE_LIMIT', 'Unsupported classifier', { classifier });
     if (!spec?.graph || !Array.isArray(spec.graph.points) || !Array.isArray(spec.graph.edges) || !Array.isArray(spec.paths) || !Array.isArray(spec.regions) || !spec.bounds || !(spec.tolerance > 0) || !(spec.constructionTolerance > 0) || !(spec.clearance >= 0)) fail('PARTITION_FAILED', 'A prepared float cut snapshot is required');
+    if (modelTransform != null && (typeof modelTransform !== 'object' ||
+      !Number.isFinite(modelTransform.scaleX) || modelTransform.scaleX <= 0 ||
+      !Number.isFinite(modelTransform.scaleY) || modelTransform.scaleY <= 0 ||
+      !Number.isFinite(modelTransform.centerX) || !Number.isFinite(modelTransform.centerY))) {
+      fail('PARTITION_FAILED', 'Model transform requires positive finite scales and finite centers');
+    }
+    const transform = modelTransform != null && (modelTransform.scaleX !== 1 || modelTransform.scaleY !== 1) ? modelTransform : null;
     const selected = classifier === 'webgpu' ? 'webgpu' : 'cpu';
     const bytesPerTriangle = 72 + 50 + 8 + 576 + (selected === 'webgpu' && gpuBufferSets === 2 ? 122 : 0);
     // Leave headroom for the cut index, seams and writer. Explicit benchmark
@@ -106,6 +113,17 @@ export async function runDirectCut({ file, spec, resourceBudget, sessionId = cry
     await phase('partitioning-source', async () => {
       let pending = null;
       await visitSourceFacets(file, {workspace,signal,batchTriangles,includeRecords:true,profiler,async onBatch(positions,first,records,total) {
+        if (transform) {
+          const { scaleX, scaleY, centerX, centerY } = transform;
+          for (let i = 0; i < positions.length; i += 3) {
+            const x = Math.fround(centerX + (positions[i] - centerX) * scaleX);
+            const y = Math.fround(centerY + (positions[i + 1] - centerY) * scaleY);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) fail('PRECISION_LIMIT', 'Model transform produces nonfinite coordinates');
+            positions[i] = x;
+            positions[i + 1] = y;
+          }
+          records = null;
+        }
         if (selected === 'webgpu') {
           const next = {positions,first,records,total,pendingLabels:gpu.classifyBatch(positions).then(result=>({result}),error=>({error}))};
           if (pending) await processBatch(pending);

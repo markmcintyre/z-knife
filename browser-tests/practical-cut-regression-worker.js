@@ -14,7 +14,7 @@ const recordKey = bytes => Array.from(bytes, value => value.toString(16).padStar
 
 // Parse the published bytes without using the cutter's mesh reader or validator.
 // Exact serialized float32 edge incidence checks both closure and opposite winding.
-function inspect(buffer) {
+function inspect(buffer, verifyNormals = false) {
   const bytes = new Uint8Array(buffer), view = new DataView(buffer);
   check(bytes.length >= 84, 'Truncated STL header');
   const count = view.getUint32(80, true);
@@ -36,6 +36,10 @@ function inspect(buffer) {
     const [a, b, c] = points, ab = b.map((x, j) => x - a[j]), ac = c.map((x, j) => x - a[j]);
     const cross = [ab[1]*ac[2]-ab[2]*ac[1], ab[2]*ac[0]-ab[0]*ac[2], ab[0]*ac[1]-ab[1]*ac[0]];
     check(cross.some(value => value !== 0), 'Degenerate output triangle');
+    if (verifyNormals) {
+      const length = Math.hypot(...cross);
+      for (let axis = 0; axis < 3; axis++) close(view.getFloat32(offset + 4 * axis, true), cross[axis] / length, 1e-5, 'Output normal');
+    }
     volume6 += a[0]*cross[0] + a[1]*cross[1] + a[2]*cross[2];
     for (let j = 0; j < 3; j++) {
       const u = pointKey(points[j]), v = pointKey(points[(j+1)%3]);
@@ -66,7 +70,7 @@ async function prepare(bounds, path, clearance) {
     svgText: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x} ${y} ${width} ${height}">${(Array.isArray(path) ? path : [path]).map((d, i) => `<path id="knife${i}" d="${d}"/>`).join('')}</svg>` });
 }
 
-async function transaction({ bytes, bounds, path, clearance = 0, diagnostics = false, classifier = 'cpu', gpuBufferSets = 1, cancel = false, preAborted = false, expectedError }) {
+async function transaction({ bytes, bounds, path, clearance = 0, diagnostics = false, classifier = 'cpu', gpuBufferSets = 1, modelTransform, verifyNormals = false, cancel = false, preAborted = false, expectedError }) {
   const sessionId = crypto.randomUUID(), operationId = crypto.randomUUID(), controller = new AbortController();
   const spec = await prepare(bounds, path, clearance);
   if (preAborted) controller.abort();
@@ -75,7 +79,7 @@ async function transaction({ bytes, bounds, path, clearance = 0, diagnostics = f
     let result;
     try {
       result = await runDirectCut({ file: new File([bytes], 'fixture.stl'), spec, resourceBudget: budget,
-        sessionId, operationId, classifier, gpuBufferSets, batchTriangles: 16384, diagnostics, signal: controller.signal,
+        sessionId, operationId, classifier, gpuBufferSets, modelTransform, batchTriangles: 16384, diagnostics, signal: controller.signal,
         onProgress: () => { progress = true; if (cancel) controller.abort(); } });
     } catch (error) {
       if (!expectedError) throw error;
@@ -87,10 +91,13 @@ async function transaction({ bytes, bounds, path, clearance = 0, diagnostics = f
     check(!expectedError, `Expected ${expectedError}, but output was published`);
     check(result.cut?.validation?.localSeams === 'passed', 'Mandatory local seam validation not reported');
     check(result.cut.validation.mode === (diagnostics ? 'passed' : 'not-run'), 'Incorrect diagnostic mode');
+    boundsEqual(result.bounds, bounds, 'Reported source bounds');
+    if (modelTransform) for (const end of ['min', 'max']) for (let axis = 0; axis < 3; axis++)
+      check(result.bounds[end][axis] === bounds[end][axis], 'Transformed source bounds must match output coordinates');
     const pieces = await Promise.all(result.pieces.map(async piece => {
       const file = piece.file;
       check(file.size === piece.byteLength, 'Published byte length does not match metadata');
-      return inspect(await file.arrayBuffer());
+      return inspect(await file.arrayBuffer(), verifyNormals);
     }));
     return pieces;
   } finally { await removeOperation({ sessionId, operationId }); }
@@ -132,6 +139,55 @@ self.onmessage = async () => {
         pieces.sort((a,b)=>a.bounds.min[0]-b.bounds.min[0]);
         for(let side=0;side<2;side++)for(const [key,count] of expected[side])check(pieces[side].records.get(key)>=count,`${classifier}: changed an unaffected STL record`);
       }
+    });
+    await run('anisotropic model scaling preserves Z and regenerates normals', async () => {
+      const bytes = cube.slice(0), view = new DataView(bytes);
+      for (let i = 0; i < view.getUint32(80, true); i++) {
+        const offset = 84 + 50 * i;
+        view.setFloat32(offset, 1, true); view.setFloat32(offset + 4, 0, true); view.setFloat32(offset + 8, 0, true);
+      }
+      const modelTransform = { scaleX: 2, scaleY: 0.5, centerX: 10, centerY: -4 };
+      const bounds = { min: [-110, -27, -50], max: [90, 23, 50] };
+      for (const classifier of navigator.gpu ? ['cpu', 'webgpu'] : ['cpu']) {
+        const unchanged = await transaction({ bytes, bounds, path: 'M-200 -100 L-200 100', modelTransform, classifier, verifyNormals: true });
+        check(unchanged.length === 1, 'Scaled outside path must leave one region');
+        boundsEqual(unchanged[0].bounds, bounds, 'Scaled unchanged geometry');
+        volume(unchanged[0], 1000000, 'Scaled unchanged volume');
+        const pieces = await transaction({ bytes, bounds, path: 'M-10 -40 L-10 40', modelTransform, classifier, verifyNormals: true });
+        check(pieces.length === 2, 'Scaled straight cut must produce two regions');
+        pieces.sort((a, b) => a.bounds.min[0] - b.bounds.min[0]);
+        for (let i = 0; i < 2; i++) {
+          boundsEqual(pieces[i].bounds, { min: [i ? -10 : -110, -27, -50], max: [i ? 90 : -10, 23, 50] }, 'Scaled cut');
+          volume(pieces[i], 500000, 'Scaled cut volume');
+        }
+      }
+    });
+    await run('scaled source bounds match float32 output coordinates', async () => {
+      const modelTransform = { scaleX: 0.317, scaleY: 1.123, centerX: 10.1, centerY: -4.2 };
+      const bounds = {
+        min: [Math.fround(modelTransform.centerX + (cubeBounds.min[0] - modelTransform.centerX) * modelTransform.scaleX), Math.fround(modelTransform.centerY + (cubeBounds.min[1] - modelTransform.centerY) * modelTransform.scaleY), cubeBounds.min[2]],
+        max: [Math.fround(modelTransform.centerX + (cubeBounds.max[0] - modelTransform.centerX) * modelTransform.scaleX), Math.fround(modelTransform.centerY + (cubeBounds.max[1] - modelTransform.centerY) * modelTransform.scaleY), cubeBounds.max[2]],
+      };
+      const pieces = await transaction({ bytes: cube, bounds, path: 'M-200 -100 L-200 100', modelTransform });
+      check(pieces.length === 1, 'Scaled outside path must leave one region');
+      boundsEqual(pieces[0].bounds, bounds, 'Fractionally scaled geometry');
+    });
+    await run('scaled outer wall clearance remains watertight', async () => {
+      const modelTransform = { scaleX: 5, scaleY: 7, centerX: -17.850000381469727, centerY: -100 / 6 };
+      const bounds = {
+        min: [Math.fround(modelTransform.centerX + (-50 - modelTransform.centerX) * modelTransform.scaleX), -250, -50],
+        max: [Math.fround(modelTransform.centerX + (50 - modelTransform.centerX) * modelTransform.scaleX), 450, 50],
+      };
+      check(bounds.min[0] === -178.60000610351562, 'Fixture must round the negative minimum outward');
+      const pieces = await transaction({ bytes: cube, bounds, path: 'M-200 280 L340 280', clearance: 0.1, modelTransform });
+      check(pieces.length === 2, 'Scaled clearance cut must produce two regions');
+      pieces.sort((a, b) => a.bounds.min[1] - b.bounds.min[1]);
+      const low = Math.fround(-80.05), high = Math.fround(-79.95), width = bounds.max[0] - bounds.min[0];
+      boundsEqual(pieces[0].bounds, { min: bounds.min, max: [bounds.max[0], low, 50] }, 'Scaled lower region');
+      boundsEqual(pieces[1].bounds, { min: [bounds.min[0], high, -50], max: bounds.max }, 'Scaled upper region');
+      volume(pieces[0], width * (low - bounds.min[1]) * 100, 'Scaled lower volume');
+      volume(pieces[1], width * (bounds.max[1] - high) * 100, 'Scaled upper volume');
+      check(pieces.every(piece => piece.components === 1), 'Scaled regions must each be connected');
     });
     await run('cube sloped', async () => {
       const pieces = await transaction({ bytes: cube, bounds: cubeBounds, path: 'M-60 -60 L60 60' });

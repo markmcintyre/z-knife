@@ -78,11 +78,38 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
       // A residual wall boundary can bound a hole in a real cap, but cannot
       // by itself justify inventing a cap over the existing source wall.
       if (unique.size && ![...unique.values()].some(edge => !edge.coplanar)) fail('PARTITION_FAILED', 'Unmatched coplanar source wall boundary', sheetDetails(group.sheetId));
+      // Independent float32 rounding can give distinct XYZ endpoints the same
+      // dominant coordinate and height. Keep the exact source vertices and use
+      // an oblique projection only for such sheets; merging them would leave
+      // the source and cap with different boundaries.
+      const other = 1 - group.axis, origin = a;
+      let project = p => [p[group.axis], p[2]];
+      const collision = projection => {
+        const points = new Map();
+        for (const edge of unique.values()) for (const p of [edge.from, edge.to]) {
+          const id = key(projection(p)), old = points.get(id);
+          if (old && key(old) !== key(p)) return true;
+          points.set(id, p);
+        }
+        return false;
+      };
+      if (collision(project)) {
+        const direction = Math.sign((b[group.axis] - a[group.axis]) * (b[other] - a[other])) || 1;
+        let found = false;
+        for (const factor of [0.5, -0.5, 0.75, -0.75, 0.25, -0.25]) {
+          const slope = factor * direction;
+          const candidate = p => [(p[group.axis] - origin[group.axis]) + slope * (p[other] - origin[other]), p[2]];
+          if (!collision(candidate)) { project = candidate; found = true; break; }
+        }
+        if (!found) fail('PRECISION_LIMIT', 'Distinct source seam points cannot be projected separately', sheetDetails(group.sheetId));
+        group.oblique = true;
+      }
       const uv = p => {
-        const q = [p[group.axis], p[2]], id = key(q), old = group.points.get(id);
+        const q = project(p), id = key(q), old = group.points.get(id);
         if (old && key(old) !== key(p)) fail('PRECISION_LIMIT', 'Distinct source seam points have the same sheet coordinates', sheetDetails(group.sheetId));
         group.points.set(id, p); return q;
       };
+      group.project = uv;
       for (const edge of unique.values()) {
         const from = uv(edge.from), to = uv(edge.to);
         group.projected.push({ from, to });
@@ -111,6 +138,34 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
         item.junction = junction;
       }
     }
+    // A source edge may lie on a sheet junction even when its endpoint is
+    // balanced within this sheet. Include those endpoints in the shared
+    // subdivision, so the other sheet can meet the actual source edge.
+    for (const group of groups.values()) {
+      group.junctionSource = new Map();
+      const sheet = spec.graph.edges[group.sheetId];
+      for (const projected of group.projected) {
+        const from = group.points.get(key(projected.from)), to = group.points.get(key(projected.to));
+        if (from[0] !== to[0] || from[1] !== to[1]) continue;
+        for (const vertex of [sheet.a, sheet.b]) {
+          const point = spec.graph.points[vertex], junction = junctions.get(`${group.region}:${vertex}`);
+          if (!junction || from[0] !== Math.fround(point[0]) || from[1] !== Math.fround(point[1])) continue;
+          junction.heights.add(from[2]); junction.heights.add(to[2]);
+          let source = group.junctionSource.get(junction);
+          if (!source) { source = { edges: new Map(), ordered: [] }; group.junctionSource.set(junction, source); }
+          const low = Math.min(from[2], to[2]), high = Math.max(from[2], to[2]), id = `${low}:${high}`;
+          if (source.edges.has(id)) fail('PARTITION_FAILED', 'Multiple source edges share a sheet junction interval', sheetDetails(group.sheetId));
+          const entry = { projected, low, high, direction: Math.sign(to[2] - from[2]) };
+          source.edges.set(id, entry); source.ordered.push(entry);
+        }
+      }
+      for (const source of group.junctionSource.values()) {
+        source.ordered.sort((a, b) => a.low - b.low || a.high - b.high);
+        for (let i = 1; i < source.ordered.length; i++) {
+          if (source.ordered[i].low < source.ordered[i-1].high) fail('PARTITION_FAILED', 'Overlapping source edges at a sheet junction', sheetDetails(group.sheetId));
+        }
+      }
+    }
     // Use a common vertical subdivision at each graph junction. Every artificial
     // wall boundary must be paired by an oppositely directed incident wall.
     for (const junction of junctions.values()) junction.sorted = [...junction.heights].sort((a,b) => a-b);
@@ -131,21 +186,40 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
           if (Math.abs(active) > 1) fail('PARTITION_FAILED', 'Overlapping material intervals at sheet junction', sheetDetails(group.sheetId));
           if (!active) continue;
           const xy = spec.graph.points[junction.vertex], low = [Math.fround(xy[0]) || 0, Math.fround(xy[1]) || 0, heights[i]], high = [low[0], low[1], heights[i+1]];
-          const project = p => {
-            const q = [p[group.axis], p[2]], id = key(q), old = group.points.get(id);
-            if (old && key(old) !== key(p)) fail('PRECISION_LIMIT', 'Junction point does not match source seam', sheetDetails(group.sheetId));
-            group.points.set(id, p); return q;
-          };
+          const project = group.project;
           // The seam imbalance is outgoing minus incoming, so close it in
           // the opposite direction along increasing height when active > 0.
           const from = active > 0 ? project(high) : project(low), to = active > 0 ? project(low) : project(high);
-          group.projected.push({ from, to });
-          const segment = `${heights[i]}:${heights[i+1]}`, value = junction.edges.get(segment) ?? { count: 0, sum: 0 };
-          value.count++; value.sum += active > 0 ? -1 : 1; junction.edges.set(segment, value);
+          const segment = `${heights[i]}:${heights[i+1]}`, wallDirection = active > 0 ? -1 : 1;
+          const sourceEdges = group.junctionSource.get(junction);
+          const source = sourceEdges?.edges.get(segment);
+          if (!source && sourceEdges) {
+            let lo = 0, hi = sourceEdges.ordered.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >>> 1;
+              if (sourceEdges.ordered[mid].low < heights[i+1]) lo = mid + 1; else hi = mid;
+            }
+            if (lo && sourceEdges.ordered[lo-1].high > heights[i]) fail('PARTITION_FAILED', 'Source edge requires subdivision at sheet junction', sheetDetails(group.sheetId));
+          }
+          if (source && source.direction === wallDirection) fail('PARTITION_FAILED', 'Source and wall have inconsistent junction winding', sheetDetails(group.sheetId));
+          if (source && source.direction === -wallDirection) {
+            // The source already owns this junction edge. Its opposite wall
+            // would retrace it; the other sheet's cap closes against the
+            // source instead. Do not discard either edge independently.
+            group.cancelledJunctionSource ??= new Set();
+            group.cancelledJunctionSource.add(source.projected);
+          } else {
+            group.projected.push({ from, to });
+          }
+          const value = junction.edges.get(segment) ?? { count: 0, sum: 0 };
+          value.count++; value.sum += wallDirection; junction.edges.set(segment, value);
         }
         while (at < items.length) active += items[at++].value;
         if (active) fail('PARTITION_FAILED', 'Unclosed material interval at sheet junction', sheetDetails(group.sheetId));
       }
+    }
+    for (const group of groups.values()) if (group.cancelledJunctionSource) {
+      group.projected = group.projected.filter(edge => !group.cancelledJunctionSource.has(edge));
     }
     for (const junction of junctions.values()) for (const [segment, value] of junction.edges) {
       if (value.count !== 2 || value.sum !== 0) fail('PARTITION_FAILED', 'Unmatched finite sheet junction boundary', { vertexId: junction.vertex, region: junction.region, segment, value, point: spec.graph.points[junction.vertex] });
@@ -181,6 +255,15 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
           hasWall ||= group.wallEdges.has(id); hasCut ||= group.cutEdges.has(id);
         }
         if (hasWall && !hasCut) fail('PARTITION_FAILED', 'Coplanar wall ring has unresolved cap ownership', sheetDetails(group.sheetId));
+      }
+      if (group.oblique) {
+        // Noding must not snap away a distinct source endpoint or subdivide a
+        // source edge: the untouched source facets cannot share such a cap.
+        if (boundary.size !== group.projected.length) fail('PARTITION_FAILED', 'Oblique cap boundary does not match source seam', sheetDetails(group.sheetId));
+        for (const edge of group.projected) {
+          const a = key(edge.from), b = key(edge.to);
+          if (boundary.get(pair(a,b)) !== sign(a,b)) fail('PARTITION_FAILED', 'Oblique cap boundary does not match source seam', sheetDetails(group.sheetId));
+        }
       }
       let reverse;
       for (const triangle of triangles) {

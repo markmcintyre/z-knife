@@ -63,8 +63,10 @@ test('synchronous cloning or worker creation failure never strands an active pro
 test('coded worker failure preserves details; cut clones the file without transferring it', async () => {
   const { client, workers } = setup();
   const input = new Blob([new Uint8Array(84)]);
-  const pending = client.cut({ file: input, spec: { revision: 1 }, resourceBudget: 4096, sessionId: 'session', operationId: 'operation' });
+  const modelTransform = { scaleX: 2, scaleY: 0.5, centerX: 3, centerY: -4 };
+  const pending = client.cut({ file: input, spec: { revision: 1 }, modelTransform, resourceBudget: 4096, sessionId: 'session', operationId: 'operation' });
   assert.equal(workers[0].request.file, input);
+  assert.deepEqual(workers[0].request.modelTransform, modelTransform);
   assert.equal(workers[0].request.sessionId, 'session');
   assert.equal(workers[0].request.operationId, 'operation');
   assert.equal(workers[0].request.resourceBudget, 4096);

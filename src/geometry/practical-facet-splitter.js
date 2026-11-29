@@ -34,6 +34,31 @@ export function createPracticalFacetSplitter({ spec, index, ledger = new Resourc
     if (identity) { account(1); cache.set(identity, q); }
     return q;
   }
+  // Independently rounded XY coordinates can reverse the order of close
+  // intersections on diagonal sheets. Derive both from one float32 sheet
+  // parameter so incident facets share the same serialized boundary.
+  function sheetIntersection(p, a, b) {
+    // At a shared finite junction, a source-edge hit can round one ULP away
+    // on each incident sheet. Use the graph endpoint for both sheets, within
+    // the requested output tolerance, before caching the source-edge hit.
+    const nearby = [a, b].filter(endpoint =>
+      endpoint.every((v, i) => Math.abs(Math.fround(p[i]) - Math.fround(v)) <= floatUlp(Math.fround(v))) &&
+      Math.hypot(Math.fround(endpoint[0]) - p[0], Math.fround(endpoint[1]) - p[1], Math.fround(p[2]) - p[2]) <= requested);
+    if (nearby.length === 1) return [nearby[0][0], nearby[0][1], p[2]];
+    const axis = Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]) ? 0 : 1, other = 1 - axis;
+    const span = b[axis] - a[axis];
+    const t = (p[axis] - a[axis]) / span;
+    const rounded = Math.fround(p[axis]), roundedT = (rounded - a[axis]) / span;
+    // Endpoints can belong to multiple sheets; don't move them independently.
+    if (!(t > 0 && t < 1 && roundedT > 0 && roundedT < 1)) return p;
+    const q = p.slice();
+    q[axis] = rounded;
+    q[other] = a[other] + roundedT * (b[other] - a[other]);
+    const output = q.map(Math.fround);
+    if (!output.every(Number.isFinite) || Math.hypot(...output.map((v, i) => v - p[i])) > requested)
+      fail('PRECISION_LIMIT', 'Generated facet vertex exceeds STL precision');
+    return q;
+  }
   function split(positions, candidateEdgeIds) {
     if (disposed) fail('RESOURCE_LIMIT', 'Facet splitter has been disposed');
     if (signal?.aborted) fail('CANCELLED', 'Geometry operation cancelled');
@@ -166,7 +191,8 @@ export function createPracticalFacetSplitter({ spec, index, ledger = new Resourc
         const ends = [lo, hi].map(t => {
           const h = t === 0 ? hits[0] : t === 1 ? hits[1] : null;
           const identity = h ? h.sourceVertex === null ? sourceIdentity(h.sourceEdge, sheet) : `vertex:${pointKey(tri[h.sourceVertex])}:${sheet}` : null;
-          const id = vertex(interpolate(hits[0].p, hits[1].p, t), identity);
+          const point = interpolate(hits[0].p, hits[1].p, t);
+          const id = vertex(!h || h.sourceVertex === null ? sheetIntersection(point, a, b) : point, identity);
           if (h && h.sourceVertex === null) {
             const i = h.sourceEdge, d = minus(pts[(i + 1) % 3].uv, pts[i].uv);
             const uv = proj(h.p), l2 = d[0] ** 2 + d[1] ** 2;
@@ -206,8 +232,23 @@ export function createPracticalFacetSplitter({ spec, index, ledger = new Resourc
           const a = s.marks[i - 1].id, b = s.marks[i].id;
           if (a === b) continue;
           const key = pairKey(a, b), old = constraints.get(key);
-          if (old && s.sheet != null && old.sheet != null && old.sheet !== s.sheet) fail('PARTITION_FAILED', 'Overlapping sheet constraints', { sheetId: s.sheet });
-          if (!old || s.sheet != null) constraints.set(key, { a, b, sheet: s.sheet });
+          if (!old) constraints.set(key, { a, b, sheets: s.sheet == null ? [] : [s.sheet] });
+          else if (s.sheet != null && !old.sheets.includes(s.sheet)) {
+            // Different finite sheets can meet along a vertical source facet:
+            // their intersection is the same vertical interval at a shared
+            // graph endpoint, but each bounds a different material sector.
+            const edge = spec.graph.edges[s.sheet];
+            for (const id of old.sheets) {
+              const other = spec.graph.edges[id];
+              const junction = [edge.a, edge.b].find(v => v === other.a || v === other.b);
+              const point = spec.graph.points[junction];
+              if (junction == null || ![pts[a].p, pts[b].p].every(p =>
+                p[0] === Math.fround(point[0]) && p[1] === Math.fround(point[1]))) {
+                fail('PARTITION_FAILED', 'Overlapping sheet constraints', { sheetId: s.sheet, otherSheetId: id, facet: tri });
+              }
+            }
+            old.sheets.push(s.sheet);
+          }
         }
       }
       // The rounded source-edge intersections define the actual serialized
@@ -237,14 +278,51 @@ export function createPracticalFacetSplitter({ spec, index, ledger = new Resourc
           fail('PRECISION_LIMIT', 'Facet triangle reversed in STL output', { facet: tri, fragment: p, sheetIds: candidateEdgeIds });
         }
         const q = p[0].map((v, k) => v + ((p[1][k] - v) + (p[2][k] - v)) / 3);
-        const region = index.locate(q[0], q[1]);
+        const sheetLabel = (id, i) => {
+          const sheet = spec.graph.edges[id], a = spec.graph.points[sheet.a], b = spec.graph.points[sheet.b];
+          const from = p[i], opposite = p[(i + 2) % 3];
+          const side = orientation([0, 0], [b[0] - a[0], b[1] - a[1]], [opposite[0] - from[0], opposite[1] - from[1]]);
+          return side === 0 ? -1 : index.gpuSnapshot?.clipSides?.[id * 2 + (side > 0 ? 0 : 1)] ?? -1;
+        };
+        let region = index.locate(q[0], q[1]);
+        if (region === -1 && spec.bounds?.min && spec.bounds?.max &&
+            q[0] >= spec.bounds.min[0] && q[0] <= spec.bounds.max[0] &&
+            q[1] >= spec.bounds.min[1] && q[1] <= spec.bounds.max[1]) {
+          // A valid, very thin fragment can lie entirely within the index's
+          // boundary ambiguity margin. Its constrained sheet edge supplies
+          // a topological side witness without moving the sample across a
+          // nearby cut or changing any serialized seam coordinates.
+          let witness = -1;
+          for (let i = 0; i < 3; i++) {
+            const constraint = constraints.get(pairKey(cell[i], cell[(i + 1) % 3]));
+            if (!constraint?.sheets.length) continue;
+            const labels = constraint.sheets.map(id => sheetLabel(id, i)).filter(label => Number.isInteger(label) && label !== -1);
+            // At a shared finite endpoint, the opposite half-plane of one
+            // sheet is not necessarily removed: it may lie beyond that
+            // sheet's endpoint and in the other sheet's retained sector.
+            const retained = labels.filter(label => label >= 0);
+            const candidates = retained.length ? retained : labels;
+            for (const label of candidates) {
+              if (witness !== -1 && witness !== label) fail('PARTITION_FAILED', 'Conflicting affected facet region witnesses', { point: q, facet: tri, sheetIds: candidateEdgeIds });
+              witness = label;
+            }
+          }
+          region = witness;
+        }
         if (region === -1) fail('PARTITION_FAILED', 'Cannot determine affected facet region', { point: q, facet: tri, sheetIds: candidateEdgeIds });
         if (region === -2) continue;
         if (!Number.isInteger(region) || region < 0) fail('PARTITION_FAILED', 'Invalid affected facet region');
         fragments.push({ region, positions: Float64Array.from(p.flat()) });
         for (let i = 0; i < 3; i++) {
           const edge = constraints.get(pairKey(cell[i], cell[(i + 1) % 3]));
-          if (edge?.sheet != null) seams.push({ sheetId: edge.sheet, region, from: p[i], to: p[(i + 1) % 3] });
+          if (!edge?.sheets.length) continue;
+          if (edge.sheets.length === 1) {
+            seams.push({ sheetId: edge.sheets[0], region, from: p[i], to: p[(i + 1) % 3] });
+          } else {
+            const owners = edge.sheets.filter(id => sheetLabel(id, i) === region);
+            if (owners.length !== 1) fail('PARTITION_FAILED', 'Ambiguous coincident sheet ownership', { facet: tri, sheetIds: edge.sheets, region });
+            seams.push({ sheetId: owners[0], region, from: p[i], to: p[(i + 1) % 3] });
+          }
         }
       }
       if (!cells.length) fail('PARTITION_FAILED', 'Facet triangulation produced no cells');
@@ -269,7 +347,7 @@ export function createPracticalFacetSplitter({ spec, index, ledger = new Resourc
     const hit = i => {
       const j = (i + 1) % 3;
       const p = interpolate(tri[i], tri[j], ds[i] / (ds[i] - ds[j]));
-      return canonical(p, `${pairKey(pointKey(tri[i]), pointKey(tri[j]))}:${sheet}`);
+      return canonical(sheetIntersection(p, a, b), `${pairKey(pointKey(tri[i]), pointKey(tri[j]))}:${sheet}`);
     };
     const next = (lone + 1) % 3, prev = (lone + 2) % 3;
     const h0 = hit(lone), h1 = hit(prev);

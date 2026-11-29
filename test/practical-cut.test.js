@@ -14,3 +14,12 @@ test('preflight preserves cancellation and invalid-input errors', async () => {
   await assert.rejects(runDirectCut({file:null,spec}), {code:'INVALID_STL'});
   await assert.rejects(runDirectCut({file,spec:{}}), {code:'PARTITION_FAILED'});
 });
+
+test('rejects malformed model transforms before opening storage', async () => {
+  const valid = { scaleX: 2, scaleY: 0.5, centerX: 10, centerY: -3 };
+  for (const modelTransform of [
+    {}, { ...valid, scaleX: 0 }, { ...valid, scaleY: -1 },
+    { ...valid, scaleX: Infinity }, { ...valid, scaleY: NaN },
+    { ...valid, centerX: Infinity }, { ...valid, centerY: NaN }, 'invalid'
+  ]) await assert.rejects(runDirectCut({ file, spec, modelTransform }), { code: 'PARTITION_FAILED' });
+});

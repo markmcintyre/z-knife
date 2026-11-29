@@ -33,6 +33,34 @@ test('closes matching finite sheet junction material intervals', async () => {
   collector.dispose();
 });
 
+test('a source edge on a junction closes against the adjacent cap without a retraced wall', async () => {
+  const collector = collect(), writer = sink();
+  const a = [0,0,0], b = [1,0,0], c = [1,1,0], A = [0,0,1], B = [1,0,Math.fround(0.8000109791755676)], C = [1,1,1];
+  const p = [1,0,Math.fround(0.7999996542930603)];
+  collector.add([
+    edge(0,0,b,a), edge(0,0,a,A), edge(0,0,A,p), edge(0,0,p,B),
+    edge(1,0,B,C), edge(1,0,C,c), edge(1,0,c,b),
+  ]);
+  await collector.finish(writer);
+  assert.equal(writer.triangles.length, 2);
+  const id = point => point.join(',');
+  const directed = new Map();
+  for (const { positions } of writer.triangles) for (let i = 0; i < positions.length; i += 9) {
+    const points = [0,3,6].map(offset => Array.from(positions.slice(i + offset, i + offset + 3)));
+    for (let j = 0; j < 3; j++) {
+      const from = id(points[j]), to = id(points[(j+1)%3]), key = `${from}/${to}`;
+      directed.set(key, (directed.get(key) ?? 0) + 1);
+    }
+  }
+  // The common lower junction is shared by the two caps with opposite
+  // winding; the upper interval is shared by the source and just one cap.
+  assert.equal(directed.get(`${id(b)}/${id(p)}`), 1);
+  assert.equal(directed.get(`${id(p)}/${id(b)}`), 1);
+  assert.equal(directed.get(`${id(B)}/${id(p)}`), 1);
+  assert.equal(directed.get(`${id(p)}/${id(B)}`) ?? 0, 0);
+  collector.dispose();
+});
+
 test('rejects an unmatched finite junction and an open source seam', async () => {
   const collector = collect();
   collector.add([edge(0,0,[0,0,0],[1,0,0]), edge(0,0,[1,0,1],[0,0,1]), edge(0,0,[0,0,1],[0,0,0])]);
@@ -42,6 +70,31 @@ test('rejects an unmatched finite junction and an open source seam', async () =>
   other.add([edge(0,0,[0.5,0,0],[1,0,0])]);
   await assert.rejects(other.finish(sink()), error => error.code === 'PARTITION_FAILED');
   other.dispose();
+});
+
+test('does not weld a near-junction source endpoint to a different float32 point', async () => {
+  const junction = [160.6999969482422,224.90000000000006];
+  const junctionSpec = { ...spec, graph: {
+    points: [[70.78659948862062,69.16542731880104], junction],
+    edges: [{ a: 0, b: 1, knife: true, pathIds: ['1:path:5'] }],
+  } };
+  const collector = createPracticalCapCollector({ spec: junctionSpec, ledger: new ResourceLedger() }), writer = sink();
+  collector.add([edge(0, 0,
+    [160.69998168945312,224.8999786376953,0.7199999690055847],
+    [160.6422576904297,224.8000030517578,0.7199999690055847])]);
+  await assert.rejects(collector.finish(writer), error =>
+    error.code === 'PARTITION_FAILED' && error.message === 'Open source seam away from a finite sheet endpoint');
+  assert.equal(writer.triangles.length, 0);
+  collector.dispose();
+});
+
+test('rejects two source edges ending at an interior vertex without inventing a cap', async () => {
+  const collector = collect(), writer = sink(), p = [0.5,0,0];
+  collector.add([edge(0,0,[0,0,0],p), edge(0,0,[1,0,0],p)]);
+  await assert.rejects(collector.finish(writer), error =>
+    error.code === 'PARTITION_FAILED' && error.message === 'Ambiguous source seam junction');
+  assert.equal(writer.triangles.length, 0);
+  collector.dispose();
 });
 
 test('rejects unproven same-region finite slits instead of dropping them', async () => {
@@ -122,11 +175,71 @@ test('preserves a float32 collinear seam chain despite normalized projection rou
   collector.dispose();
 });
 
-test('rejects distinct output seam vertices that collide in the sheet projection', async () => {
+test('preserves distinct float32 seam vertices when dominant-axis projection collides', async () => {
   const collector = collect(), writer = sink();
-  const ring = [[0,0,0], [0.5,0,0], [0.5,2**-23,0], [1,0,1], [0,0,1]];
+  const ring = [[0,0,0], [0.5,0,0], [0.5,2**-20,0], [1,0,1], [0,0,1]];
   for (let i = 0; i < ring.length; i++) collector.add([edge(0, 0, ring[i], ring[(i+1)%ring.length])]);
-  await assert.rejects(collector.finish(writer), error => error.code === 'PRECISION_LIMIT');
+  await collector.finish(writer);
+  assert.equal(writer.triangles.length, 1);
+  const positions = writer.triangles[0].positions, edges = new Map();
+  const pointKey = p => p.join(',');
+  for (let i = 0; i < positions.length; i += 9) {
+    const triangle = [0,3,6].map(offset => Array.from(positions.slice(i+offset, i+offset+3)));
+    for (let j = 0; j < 3; j++) {
+      const from = pointKey(triangle[j]), to = pointKey(triangle[(j+1)%3]);
+      const id = [from,to].sort().join('/'), entries = edges.get(id) ?? [];
+      entries.push(`${from}/${to}`); edges.set(id, entries);
+    }
+  }
+  for (let i = 0; i < ring.length; i++) {
+    const from = pointKey(ring[i]), to = pointKey(ring[(i+1)%ring.length]);
+    const id = [from,to].sort().join('/');
+    assert.deepEqual(edges.get(id), [`${to}/${from}`]);
+    edges.delete(id);
+  }
+  for (const entries of edges.values()) {
+    assert.equal(entries.length, 2);
+    assert.equal(entries[0], entries[1].split('/').reverse().join('/'));
+  }
+  collector.dispose();
+});
+
+test('projects a captured rotated-square float32 seam collision without moving its vertices', async () => {
+  const rotatedSpec = { ...spec, graph: {
+    points: [[321.3999938964844,205.77070762636077], [250.6999969482422,135.07071067811862]],
+    edges: [{ a: 0, b: 1, knife: true, pathIds: ['1:path:2'] }],
+  } };
+  const p = [283.60418701171875,167.97488403320312,0.23999999463558197];
+  const q = [283.60418701171875,167.97491455078125,0.23999999463558197];
+  const ring = [p, q, [p[0]+1,p[1]+1,p[2]], [p[0]+1,p[1]+1,1], [p[0],p[1],1]];
+  const collector = createPracticalCapCollector({ spec: rotatedSpec, ledger: new ResourceLedger() }), writer = sink();
+  for (let i = 0; i < ring.length; i++) collector.add([edge(0, 0, ring[i], ring[(i+1)%ring.length])]);
+  await collector.finish(writer);
+  assert.equal(writer.triangles.length, 1);
+  const positions = writer.triangles[0].positions, directed = [];
+  for (let i = 0; i < positions.length; i += 9) {
+    const triangle = [0,3,6].map(offset => Array.from(positions.slice(i+offset, i+offset+3)).join(','));
+    for (let j = 0; j < 3; j++) directed.push(`${triangle[j]}/${triangle[(j+1)%3]}`);
+  }
+  assert.equal(directed.filter(value => value === `${q.join(',')}/${p.join(',')}`).length, 1);
+  assert.equal(directed.filter(value => value === `${p.join(',')}/${q.join(',')}`).length, 0);
+  collector.dispose();
+});
+
+test('rejects projected vertices too close to stitch without losing a source edge', async () => {
+  const collector = collect(), writer = sink();
+  const ring = [[0,0,0], [0.5,0,0], [0.5,2**-30,0], [1,0,1], [0,0,1]];
+  for (let i = 0; i < ring.length; i++) collector.add([edge(0, 0, ring[i], ring[(i+1)%ring.length])]);
+  await assert.rejects(collector.finish(writer), error => error.code === 'PARTITION_FAILED' || error.code === 'PRECISION_LIMIT');
+  assert.equal(writer.triangles.length, 0);
+  collector.dispose();
+});
+
+test('rejects a self-crossing projected seam without publishing a cap', async () => {
+  const collector = collect(), writer = sink();
+  const ring = [[0,0,0], [1,0,1], [0,0,1], [1,0,0]];
+  for (let i = 0; i < ring.length; i++) collector.add([edge(0, 0, ring[i], ring[(i+1)%ring.length])]);
+  await assert.rejects(collector.finish(writer), error => error.code === 'PARTITION_FAILED');
   assert.equal(writer.triangles.length, 0);
   collector.dispose();
 });

@@ -66,10 +66,10 @@ export class GeometryClient {
     return this.request('load', { file, ...operation }, [], onProgress, operation);
   }
 
-  cut({ file, spec, resourceBudget, sessionId, operationId, onProgress, profile = false, diagnostics = false }) {
+  cut({ file, spec, modelTransform, resourceBudget, sessionId, operationId, onProgress, profile = false, diagnostics = false }) {
     if (this.active) return Promise.reject(new GeometryError('BUSY', 'A geometry request is already running'));
     if (!(file instanceof Blob)) return Promise.reject(new GeometryError('INVALID_STL', 'Cut requires an STL file'));
-    return this.request('cut', { file, spec, resourceBudget, sessionId, operationId, profile, diagnostics }, [], onProgress);
+    return this.request('cut', { file, spec, modelTransform, resourceBudget, sessionId, operationId, profile, diagnostics }, [], onProgress);
   }
 
   settle(error, result) {

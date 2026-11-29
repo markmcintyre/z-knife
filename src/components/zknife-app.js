@@ -361,6 +361,13 @@ export class ZKnifeApp extends HTMLElement {
                   <span class="file-copy"><strong id="modelFileName">No model selected</strong><span id="modelFileHint">STL or OBJ file · units in mm</span></span>
                   <label class="file-picker">Choose model<input id="stl" type="file" accept=".stl,.obj,model/stl,model/obj" aria-label="Choose STL or OBJ file" /></label>
                 </div>
+                <div id="modelSizeControls" class="stack" hidden>
+                  <div class="grid-2">
+                    <label class="stack">Width · X (mm)<input id="modelWidth" type="number" min="0" step="any" disabled /></label>
+                    <label class="stack">Height · Y (mm)<input id="modelHeight" type="number" min="0" step="any" disabled /></label>
+                  </div>
+                  <label><input id="modelAspectLock" type="checkbox" checked disabled /> Lock aspect ratio</label>
+                </div>
               </div>
             </section>
 
@@ -444,6 +451,10 @@ export class ZKnifeApp extends HTMLElement {
       sourceChunks: [],
       sourceName: 'model',
       bounds: null,
+      sourceBounds: null,
+      modelTransform: null,
+      modelSizeDirty: false,
+      modelAspectRatio: null,
       patternShape: 'square',
       svgText: '',
       isPreparing: false,
@@ -500,6 +511,22 @@ export class ZKnifeApp extends HTMLElement {
     this.piecesCount = this.shadowRoot.querySelector('#piecesCount');
     this.modelFileName = this.shadowRoot.querySelector('#modelFileName');
     this.modelFileHint = this.shadowRoot.querySelector('#modelFileHint');
+    this.modelSizeControls = this.shadowRoot.querySelector('#modelSizeControls');
+    this.modelWidthInput = this.shadowRoot.querySelector('#modelWidth');
+    this.modelHeightInput = this.shadowRoot.querySelector('#modelHeight');
+    this.modelAspectLock = this.shadowRoot.querySelector('#modelAspectLock');
+    for (const input of [this.modelWidthInput, this.modelHeightInput]) {
+      input.addEventListener('input', () => this.editModelSize(input));
+      input.addEventListener('change', () => this.applyModelSize());
+      input.addEventListener('blur', () => this.applyModelSize());
+    }
+    this.modelAspectLock.addEventListener('change', () => {
+      const width = Number(this.modelWidthInput.value), height = Number(this.modelHeightInput.value);
+      if (this.modelAspectLock.checked && this.modelWidthInput.value.trim() && this.modelHeightInput.value.trim()
+        && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+        this.state.modelAspectRatio = width / height;
+      }
+    });
     this.progress = this.shadowRoot.querySelector('#progress');
     this.generatedOptions = this.shadowRoot.querySelector('#generatedOptions');
     this.svgOptions = this.shadowRoot.querySelector('#svgOptions');
@@ -891,11 +918,66 @@ export class ZKnifeApp extends HTMLElement {
   }
 
 
+  editModelSize(input) {
+    if (!this.state.sourceBounds) return;
+    this.state.modelSizeDirty = true;
+    this.invalidateInputs();
+    const value = Number(input.value);
+    const ratio = this.state.modelAspectRatio;
+    if (this.modelAspectLock.checked && input.value.trim() && Number.isFinite(value) && value > 0
+      && Number.isFinite(ratio) && ratio > 0) {
+      const other = input === this.modelWidthInput ? this.modelHeightInput : this.modelWidthInput;
+      other.value = String(input === this.modelWidthInput ? value / ratio : value * ratio);
+    }
+    this.setStatus('Enter positive model dimensions, then finish editing to apply them.');
+  }
+
+  applyModelSize() {
+    if (!this.state.modelSizeDirty || !this.state.sourceBounds) return;
+    const width = Number(this.modelWidthInput.value), height = Number(this.modelHeightInput.value);
+    const source = this.state.sourceBounds;
+    const sourceWidth = source.max[0] - source.min[0], sourceHeight = source.max[1] - source.min[1];
+    const scaleX = width / sourceWidth, scaleY = height / sourceHeight;
+    const centerX = (source.min[0] + source.max[0]) / 2, centerY = (source.min[1] + source.max[1]) / 2;
+    if (!this.modelWidthInput.value.trim() || !this.modelHeightInput.value.trim()
+      || ![width, height, scaleX, scaleY, centerX, centerY].every(Number.isFinite)
+      || width <= 0 || height <= 0 || scaleX <= 0 || scaleY <= 0) {
+      this.setStatus('Model width and height must be finite positive numbers, and the original XY bounds must have positive size.', 'error');
+      this.updateActions();
+      return;
+    }
+    const transform = scaleX === 1 && scaleY === 1 ? null : { scaleX, scaleY, centerX, centerY };
+    const bounds = {
+      min: [transform ? Math.fround(centerX + (source.min[0] - centerX) * scaleX) : source.min[0], transform ? Math.fround(centerY + (source.min[1] - centerY) * scaleY) : source.min[1], source.min[2]],
+      max: [transform ? Math.fround(centerX + (source.max[0] - centerX) * scaleX) : source.max[0], transform ? Math.fround(centerY + (source.max[1] - centerY) * scaleY) : source.max[1], source.max[2]],
+    };
+    if (![...bounds.min, ...bounds.max].every(Number.isFinite)) {
+      this.setStatus('Model dimensions produce non-finite bounds.', 'error');
+      return;
+    }
+    this.state.modelTransform = transform;
+    this.state.bounds = bounds;
+    this.state.modelSizeDirty = false;
+    this.state.modelAspectRatio = width / height;
+    this.displaySource({ frame: true });
+    if (this.state.patternShape === 'svg') this.prepare();
+    else this.generatePattern();
+  }
+
   clearSource() {
     this.state.sourceFile = null;
     this.state.sourceChunks = [];
     this.state.sourceMetadata = null;
     this.state.bounds = null;
+    this.state.sourceBounds = null;
+    this.state.modelTransform = null;
+    this.state.modelSizeDirty = false;
+    this.state.modelAspectRatio = null;
+    this.modelWidthInput.value = '';
+    this.modelHeightInput.value = '';
+    this.modelAspectLock.checked = true;
+    this.modelWidthInput.disabled = this.modelHeightInput.disabled = this.modelAspectLock.disabled = true;
+    this.modelSizeControls.hidden = true;
     this.viewport.clearAll();
     this.renderMeta();
     this.updateActions();
@@ -968,6 +1050,18 @@ export class ZKnifeApp extends HTMLElement {
     this.state.sourceChunks = chunks;
     this.state.sourceName = name;
     this.state.bounds = metadata.bounds;
+    this.state.sourceBounds = metadata.bounds;
+    this.state.modelTransform = null;
+    this.state.modelSizeDirty = false;
+    const width = metadata.bounds.max[0] - metadata.bounds.min[0];
+    const height = metadata.bounds.max[1] - metadata.bounds.min[1];
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) this.state.modelSizeDirty = true;
+    this.modelWidthInput.value = String(width);
+    this.modelHeightInput.value = String(height);
+    this.state.modelAspectRatio = width / height;
+    this.modelAspectLock.checked = true;
+    this.modelWidthInput.disabled = this.modelHeightInput.disabled = this.modelAspectLock.disabled = false;
+    this.modelSizeControls.hidden = false;
     this.state.sourceMetadata = metadata;
     this.state.showingSource = true;
     this.viewport.setSourceMesh(chunks, metadata.bounds);
@@ -1034,6 +1128,11 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   async prepare() {
+    if (this.state.modelSizeDirty) {
+      this.setStatus('Apply valid positive model dimensions before cutting.', 'error');
+      this.updateActions();
+      return;
+    }
     try {
       this.state.clearance = this.readClearanceControl();
     } catch (error) {
@@ -1119,6 +1218,7 @@ export class ZKnifeApp extends HTMLElement {
       const workload = {};
       const result = await this.geometryClient.cut({
         file: this.state.sourceFile,
+        modelTransform: this.state.modelTransform,
         spec,
         ...operation,
         onProgress: ({ stage, completed, total, counts: reportedCounts }) => {
@@ -1200,7 +1300,7 @@ export class ZKnifeApp extends HTMLElement {
     if (!sourceFile || !bounds) return;
     this.previewGeneration++;
     this.state.showingSource = true;
-    this.viewport.setSourceMesh(sourceChunks, bounds, { frame });
+    this.viewport.setSourceMesh(sourceChunks, bounds, { frame, modelTransform: this.state.modelTransform });
   }
 
   showSourceMesh() {
@@ -1277,7 +1377,7 @@ export class ZKnifeApp extends HTMLElement {
 
   updateActions() {
     const busy = Boolean(this.activeRequest);
-    const canCut = Boolean(this.preparedCut && this.state.sourceFile && !busy);
+    const canCut = Boolean(this.preparedCut && this.state.sourceFile && !this.state.modelSizeDirty && !busy);
     const canPreview = this.canPreviewPieces();
     const canExport = this.hasCurrentExports();
     const hasSelected = this.state.selectedPieceIndex !== null;
