@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Practical cutter benchmark</title></head><body>
+<script>
+const report = data => fetch('/__practical/browser-error', {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}).catch(() => {});
+addEventListener('error', e => report({message:e.message, stack:e.error?.stack}));
+addEventListener('unhandledrejection', e => report({message:String(e.reason?.message || e.reason), stack:e.reason?.stack}));
+</script><script type="module" src="./practical-benchmark.js"></script></body></html>

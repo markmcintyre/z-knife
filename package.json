@@ -1,0 +1,23 @@
+{
+  "name": "z-knife",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "box-intersect": "1.0.2",
+    "buffer": "6.0.3",
+    "cdt2d": "1.0.0",
+    "clean-pslg": "1.1.2",
+    "fast-xml-parser": "5.10.1",
+    "robust-predicates": "3.0.3",
+    "three": "0.185.1"
+  },
+  "devDependencies": {
+    "vite": "8.2.1"
+  }
+}

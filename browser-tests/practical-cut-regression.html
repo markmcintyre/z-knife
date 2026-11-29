@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Practical cut regression tests</title></head>
+<body>
+<h1>Practical cut regression tests</h1>
+<button id="run">Run practical cut tests</button>
+<pre id="output">Not run</pre>
+<script type="module">
+  const output = document.querySelector('#output');
+  document.querySelector('#run').addEventListener('click', () => {
+    output.textContent = 'Running';
+    const worker = new Worker(new URL('./practical-cut-regression-worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => { output.textContent = JSON.stringify(data, null, 2); worker.terminate(); };
+    worker.onerror = event => { output.textContent = `Worker error: ${event.message}`; worker.terminate(); };
+    worker.postMessage({});
+  });
+</script>
+</body>
+</html>
