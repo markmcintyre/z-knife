@@ -36,6 +36,29 @@ const copyShader = `
   }
 `;
 
+const bloomExtractShader = `
+  uniform sampler2D image;
+  varying vec2 vUv;
+  void main() {
+    vec3 color = texture2D(image, vUv).rgb;
+    float brightness = max(max(color.r, color.g), color.b);
+    gl_FragColor = vec4(color * (max(brightness - 1.0, 0.0) / max(brightness, 0.0001)), 1.0);
+  }
+`;
+
+const bloomCompositeShader = `
+  uniform sampler2D image;
+  uniform sampler2D bloomImage;
+  varying vec2 vUv;
+  void main() {
+    vec4 color = texture2D(image, vUv);
+    color.rgb += texture2D(bloomImage, vUv).rgb * 0.28;
+    gl_FragColor = color;
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }
+`;
+
 function target(depthBuffer) {
   return new THREE.WebGLRenderTarget(1, 1, { depthBuffer, stencilBuffer: false });
 }
@@ -54,6 +77,39 @@ export class FocusRenderer {
     this.background = target(true);
     this.blurred = target(false);
     this.scratch = target(false);
+    this.bloomEnabled = false;
+    this.bloomScene = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType, depthBuffer: true, stencilBuffer: false,
+    });
+    this.bloomSource = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType, depthBuffer: true, stencilBuffer: false,
+    });
+    this.bloomScratch = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType, depthBuffer: false, stencilBuffer: false,
+    });
+    this.bloomBlurred = new THREE.WebGLRenderTarget(1, 1, {
+      type: THREE.HalfFloatType, depthBuffer: false, stencilBuffer: false,
+    });
+    this.bloomClearColor = new THREE.Color();
+    this.bloomExtractMaterial = new THREE.ShaderMaterial({
+      uniforms: { image: { value: this.bloomSource.texture } },
+      vertexShader,
+      fragmentShader: bloomExtractShader,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.bloomCompositeMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        image: { value: this.bloomScene.texture },
+        bloomImage: { value: this.bloomBlurred.texture },
+      },
+      vertexShader,
+      fragmentShader: bloomCompositeShader,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: true,
+    });
     this.blurMaterial = new THREE.ShaderMaterial({
       uniforms: {
         image: { value: null },
@@ -100,6 +156,10 @@ export class FocusRenderer {
       this.background.setSize(width, height);
       this.scratch.setSize(Math.max(1, Math.floor(width / 2)), Math.max(1, Math.floor(height / 2)));
       this.blurred.setSize(this.scratch.width, this.scratch.height);
+      this.bloomScene.setSize(width, height);
+      this.bloomSource.setSize(Math.max(1, Math.floor(width / 4)), Math.max(1, Math.floor(height / 4)));
+      this.bloomScratch.setSize(Math.max(1, Math.floor(width / 4)), Math.max(1, Math.floor(height / 4)));
+      this.bloomBlurred.setSize(this.bloomScratch.width, this.bloomScratch.height);
       this.invalidate();
     }
   }
@@ -108,7 +168,72 @@ export class FocusRenderer {
     this.dirty = true;
   }
 
+  setBloomEnabled(enabled) {
+    this.bloomEnabled = Boolean(enabled);
+  }
+
   render(scene, camera, pieceMeshes, selectedIndex, focusAmount) {
+    if (!this.bloomEnabled) {
+      this.renderScene(scene, camera, pieceMeshes, selectedIndex, focusAmount);
+      return;
+    }
+
+    this.resize();
+    const renderer = this.renderer;
+    const previousTarget = renderer.getRenderTarget();
+    const previousCubeFace = renderer.getActiveCubeFace();
+    const previousMipmapLevel = renderer.getActiveMipmapLevel();
+    const previousAutoClear = renderer.autoClear;
+    try {
+      renderer.setRenderTarget(this.bloomScene);
+      renderer.autoClear = true;
+      this.renderScene(scene, camera, pieceMeshes, selectedIndex, focusAmount);
+
+      // Only explicitly marked laser effects contribute to the bloom, not bright
+      // model surfaces or the scene background.
+      const previousLayers = camera.layers.mask;
+      const previousBackground = scene.background;
+      const previousClearAlpha = renderer.getClearAlpha();
+      renderer.getClearColor(this.bloomClearColor);
+      try {
+        camera.layers.set(31);
+        scene.background = null;
+        renderer.setClearColor(0x000000, 0);
+        renderer.setRenderTarget(this.bloomSource);
+        renderer.autoClear = true;
+        renderer.render(scene, camera);
+      } finally {
+        camera.layers.mask = previousLayers;
+        scene.background = previousBackground;
+        renderer.setClearColor(this.bloomClearColor, previousClearAlpha);
+      }
+
+      renderer.autoClear = false;
+      this.quad.material = this.bloomExtractMaterial;
+      renderer.setRenderTarget(this.bloomScratch);
+      renderer.render(this.quadScene, this.quadCamera);
+
+      this.quad.material = this.blurMaterial;
+      this.blurMaterial.uniforms.image.value = this.bloomScratch.texture;
+      this.blurMaterial.uniforms.stepSize.value.set(1 / this.bloomScratch.width, 0);
+      renderer.setRenderTarget(this.bloomBlurred);
+      renderer.render(this.quadScene, this.quadCamera);
+      this.blurMaterial.uniforms.image.value = this.bloomBlurred.texture;
+      this.blurMaterial.uniforms.stepSize.value.set(0, 1 / this.bloomScratch.height);
+      renderer.setRenderTarget(this.bloomScratch);
+      renderer.render(this.quadScene, this.quadCamera);
+
+      this.bloomCompositeMaterial.uniforms.bloomImage.value = this.bloomScratch.texture;
+      this.quad.material = this.bloomCompositeMaterial;
+      renderer.setRenderTarget(previousTarget, previousCubeFace, previousMipmapLevel);
+      renderer.render(this.quadScene, this.quadCamera);
+    } finally {
+      renderer.setRenderTarget(previousTarget, previousCubeFace, previousMipmapLevel);
+      renderer.autoClear = previousAutoClear;
+    }
+  }
+
+  renderScene(scene, camera, pieceMeshes, selectedIndex, focusAmount) {
     const selected = selectedIndex == null ? null : pieceMeshes[selectedIndex];
     if (!selected) {
       this.cachedSelection = null;
@@ -188,6 +313,12 @@ export class FocusRenderer {
     this.background.dispose();
     this.blurred.dispose();
     this.scratch.dispose();
+    this.bloomScene.dispose();
+    this.bloomSource.dispose();
+    this.bloomScratch.dispose();
+    this.bloomBlurred.dispose();
+    this.bloomExtractMaterial.dispose();
+    this.bloomCompositeMaterial.dispose();
     this.quadGeometry.dispose();
     this.blurMaterial.dispose();
     this.copyMaterial.dispose();

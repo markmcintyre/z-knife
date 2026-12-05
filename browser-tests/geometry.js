@@ -210,6 +210,414 @@ test('new models open straight on with their full bounds in view', async () => {
     }
   } finally { viewport.remove(); }
 });
+test('laser cut traces disconnected segments by length and restores the camera', async () => {
+  const viewport = document.createElement('zknife-viewport');
+  viewport.style.cssText = 'position:fixed;left:-1000px;width:320px;height:240px';
+  document.body.append(viewport);
+  const bounds = { min:[0,-10,-5], max:[140,10,5] };
+  const spec = {
+    bounds, modelId: 'laser', svgTransform: { offsetX:0, offsetY:0, scale:1 }, bufferContours: [],
+    graph: { points:[[0,0],[10,0],[100,0],[130,0]], edges:[
+      { a:0, b:1, knife:true }, { a:2, b:3, knife:true },
+    ] },
+  };
+  try {
+    viewport.setSourceMesh([{ positions: new Float32Array([0,-10,-5, 140,-10,-5, 0,10,5]) }], bounds);
+    viewport.setPreparedCut(spec);
+    viewport.camera.position.set(170, 130, 220);
+    viewport.camera.lookAt(viewport.controls.target);
+    const position = viewport.camera.position.clone(), target = viewport.controls.target.clone();
+    const nearPlane = viewport.camera.near, farPlane = viewport.camera.far;
+    const bloomChanges = [], renderer = viewport.focusRenderer;
+    const setBloomEnabled = renderer.setBloomEnabled;
+    renderer.setBloomEnabled = function (enabled) {
+      bloomChanges.push(enabled);
+      return setBloomEnabled.call(this, enabled);
+    };
+    viewport.startCutAnimation(spec);
+    if (viewport.reducedMotion.matches) {
+      check(!viewport.cutAnimation, 'reduced motion started a decorative animation');
+      await viewport.finishCutAnimation();
+    } else {
+      const a = viewport.cutAnimation;
+      check(a && !viewport.controls.enabled && !viewport.overlayGroup.visible, 'laser pose did not suspend interaction');
+      check(bloomChanges.at(-1) === true, 'laser visual did not enable bloom');
+      near(viewport.camera.position.distanceTo(position), 0, 1e-8);
+      near(viewport.controls.target.distanceTo(target), 0, 1e-8);
+      near(a.pivot.rotation.x, 0, 1e-9);
+      near(a.plate.material.opacity, 0, 1e-9);
+      const plateStart = a.plate.position.x, plateCenter = (bounds.min[0] + bounds.max[0]) / 2;
+      check(plateStart < plateCenter, 'plate did not start outside the cutting position');
+      viewport.updateCutAnimation(a.started + 600);
+      check(a.pivot.rotation.x < 0 && a.pivot.rotation.x > -Math.PI * 65 / 180, 'model did not move into the cutting pose');
+      check(a.plate.position.x > plateStart && a.plate.position.x < plateCenter, 'plate did not move into place');
+      near(a.plate.material.opacity, 0.5, 1e-8);
+      viewport.updateCutAnimation(a.started + 1200);
+      near(a.plate.position.x, plateCenter, 1e-8);
+      near(a.plate.material.opacity, 1, 1e-8);
+      const cuttingView = viewport.camera.position.clone().sub(a.center).normalize();
+      const surfaceNormal = cuttingView.clone().set(0, Math.sin(Math.PI * 65 / 180), Math.cos(Math.PI * 65 / 180));
+      check(cuttingView.y > 0 && cuttingView.dot(surfaceNormal) > 0.65 && cuttingView.dot(surfaceNormal) < 0.9,
+        'camera is not looking down at an upward-facing table');
+      const cuttingPosition = viewport.camera.position.clone();
+      check(a.trailGeometry.drawRange.count === 0 && !a.beam.visible, 'zero progress rendered a trail');
+      viewport.setCutAnimationProgress(0.5);
+      viewport.updateCutAnimation(a.progressStarted + 300);
+      near(a.fraction, 0.25, 1e-9);
+      near(a.beam.geometry.attributes.position.getX(0), 10, 1e-6);
+      viewport.updateCutAnimation(a.progressStarted + 335);
+      check(a.beam.material.opacity > 0 && a.beam.material.opacity < 0.9, 'beam did not fade out at the gap');
+      viewport.updateCutAnimation(a.progressStarted + 380);
+      check(!a.beam.visible, 'beam stayed on while changing cuts');
+      near(a.beam.geometry.attributes.position.getX(0), 100, 1e-6);
+      viewport.updateCutAnimation(a.progressStarted + 480);
+      check(a.beam.visible && a.beam.material.opacity > 0 && a.beam.material.opacity < 0.9, 'beam did not fade back in');
+      check(a.particleGeometry.drawRange.count > 0, 'reignited laser did not produce sparks');
+      viewport.updateCutAnimation(a.progressStarted + 520);
+      check(viewport.camera.position.distanceTo(cuttingPosition) > 0.01, 'camera did not move during the cut');
+      check(a.fraction > 0.25 && a.fraction < 1, 'reported progress did not advance the trace');
+      check(a.trailGeometry.drawRange.count === 12 && a.beam.visible, 'half progress did not reach the second segment');
+      const trail = a.trailGeometry.attributes.position, beam = a.beam.geometry.attributes.position;
+      near(trail.getX(0), 0, 1e-6);
+      near(trail.getX(2), 10, 1e-6);
+      near(trail.getX(6), 100, 1e-6);
+      near(trail.getX(8), 100 + a.fraction * 40 - 10, 1e-5);
+      near(beam.getX(0), (trail.getX(8) + trail.getX(11)) / 2, 1e-6);
+      near(beam.getY(0), (trail.getY(8) + trail.getY(11)) / 2, 1e-6);
+      near(beam.getZ(0), trail.getZ(8), 1e-6);
+      a.content.updateWorldMatrix(true, false);
+      const beamTop = a.content.localToWorld(viewport.camera.position.clone().set(beam.getX(1), beam.getY(1), beam.getZ(1)));
+      const cameraForward = viewport.camera.position.clone().set(0, 0, -1).applyQuaternion(viewport.camera.quaternion);
+      check(beamTop.sub(viewport.camera.position).dot(cameraForward) < 0, 'beam does not extend behind the camera');
+      const heat = a.glow.geometry.attributes.color;
+      const hot = heat.getX(1) + heat.getY(1) + heat.getZ(1);
+      check(hot > 0, 'newly cut trail did not glow');
+      check(a.dust.visible && a.dustGeometry.drawRange.count > 0, 'beam has no visible dust');
+      const dustPositions = a.dustGeometry.attributes.position;
+      let dustInBeam = false;
+      for (let i = 0; i < a.dustGeometry.drawRange.count; i++) {
+        const z = dustPositions.getZ(i);
+        if (z > beam.getZ(0) && z < beam.getZ(1)) dustInBeam = true;
+      }
+      check(dustInBeam, 'dust is not distributed along the beam');
+      const dustHeights = Array.from({ length: a.dustCount }, (_, i) => dustPositions.getZ(i));
+      const sparkTime = a.progressStarted + 520;
+      for (const slot of a.particleSlots) slot.born = -Infinity;
+      Object.assign(a.particleSlots[0], { born: sparkTime, x: 0, y: 0, vx: a.extent * 0.00032, vy: 0, vz: a.extent * 0.00072 });
+      a.lastEmission = sparkTime + 2000;
+      viewport.updateCutAnimation(sparkTime + 160);
+      const sparks = a.particleGeometry.attributes.position;
+      check(a.particles.isLineSegments && a.particleGeometry.drawRange.count === 2, 'spark is not a line streak');
+      const sparkColors = a.particleGeometry.attributes.color, initialBrightness = sparkColors.getX(1);
+      check(initialBrightness > 0 && sparkColors.getX(0) < initialBrightness, 'spark streak lacks a bright head and fading tail');
+      check(sparks.getZ(1) > a.z + a.extent * 0.05 && sparks.getZ(1) < a.z + a.extent * 0.065, 'spark did not reach the intended height');
+      viewport.updateCutAnimation(sparkTime + 320);
+      near(sparks.getZ(1), a.z, 1e-5);
+      viewport.updateCutAnimation(sparkTime + 350);
+      check(sparks.getZ(1) > a.z && sparks.getX(1) > sparks.getX(0), 'spark did not bounce above the surface as a streak');
+      viewport.updateCutAnimation(sparkTime + 528);
+      near(sparks.getZ(1), a.z, 1e-5);
+      viewport.updateCutAnimation(sparkTime + 550);
+      check(sparks.getZ(1) > a.z, 'spark did not bounce a second time');
+      check(sparkColors.getX(1) < initialBrightness && sparkColors.getX(1) > 0, 'spark did not fade with age');
+      check(sparks.getX(1) > a.extent * 0.16 && sparks.getX(1) < a.extent * 0.19, 'spark travel is outside the intended range');
+      viewport.updateCutAnimation(sparkTime + 600);
+      near(sparkColors.getX(1), 0, 1e-6);
+      viewport.updateCutAnimation(sparkTime + 601);
+      check(a.particleGeometry.drawRange.count === 0, 'expired spark remained visible');
+      const drift = dustHeights.map((z, i) => dustPositions.getZ(i) - z);
+      check(drift.some(d => d > 1e-5) && drift.some(d => d < -1e-5), 'dust motes drifted together vertically');
+      check(a.core.material.color.r < 0.2 && a.core.material.color.g < 0.2 && a.core.material.color.b < 0.2,
+        'cooled cut is not a dark line');
+      const reported = a.fraction;
+      viewport.updateCutAnimation(a.progressStarted + 1550);
+      const predicted = a.fraction;
+      check(predicted > reported && predicted < 1, 'trace did not continue while waiting for another report');
+      viewport.updateCutAnimation(a.progressStarted + 2000);
+      check(a.fraction >= predicted && a.fraction < 1, 'predicted progress regressed or reached completion');
+      viewport.setCutAnimationProgress(0.1);
+      viewport.updateCutAnimation(a.progressStarted + 3000);
+      check(a.fraction >= predicted && a.fraction < 1, 'lower report regressed or completed the trace');
+      const cooled = heat.getX(1) + heat.getY(1) + heat.getZ(1);
+      check(cooled < hot * 0.1, 'older trail did not cool');
+      viewport.setCutAnimationProgress(1);
+      viewport.updateCutAnimation(a.progressStarted + 10000);
+      near(a.fraction, 1, 1e-9);
+      near(trail.getX(8), 130, 1e-6);
+      const finished = viewport.finishCutAnimation();
+      viewport.cancelCutAnimation();
+      await finished;
+      check(!viewport.cutAnimation && viewport.controls.enabled && viewport.overlayGroup.visible, 'cancel did not restore the viewport');
+      check(bloomChanges.at(-1) === false, 'cancellation left bloom enabled');
+    }
+    near(viewport.camera.position.distanceTo(position), 0, 1e-8);
+    near(viewport.controls.target.distanceTo(target), 0, 1e-8);
+    near(viewport.camera.near, nearPlane, 1e-8);
+    near(viewport.camera.far, farPlane, 1e-8);
+
+    const empty = { ...spec, graph: { points:[[0,0]], edges:[{ a:0, b:0, knife:true }] } };
+    viewport.startCutAnimation(empty);
+    if (viewport.cutAnimation) {
+      const a = viewport.cutAnimation;
+      viewport.setCutAnimationProgress(1);
+      viewport.updateCutAnimation(a.progressStarted + 300);
+      check(a.trailGeometry.drawRange.count === 0 && !a.beam.visible && a.dustGeometry.drawRange.count === 0,
+        'zero-length graph rendered laser effects');
+      viewport.cancelCutAnimation();
+    }
+    const preference = viewport.reducedMotion;
+    viewport.reducedMotion = { matches:true };
+    try {
+      viewport.startCutAnimation(spec);
+      check(!viewport.cutAnimation, 'reduced motion created laser effects');
+      check(bloomChanges.at(-1) !== true, 'reduced motion enabled bloom');
+      await viewport.finishCutAnimation();
+    } finally { viewport.reducedMotion = preference; }
+  } finally { viewport.remove(); }
+});
+
+test('laser cut retains marks at the configured width until cleared', async () => {
+  const viewport = document.createElement('zknife-viewport');
+  viewport.style.cssText = 'position:fixed;left:-1000px;width:320px;height:240px';
+  document.body.append(viewport);
+  const bounds = { min:[0,0,0], max:[100,100,10] };
+  const spec = { bounds, clearance:4, graph:{ points:[[10,50],[90,50]], edges:[{ a:0, b:1, knife:true }] } };
+  try {
+    viewport.setSourceMesh([{ positions:new Float32Array([0,0,0, 100,0,0, 0,100,10]) }], bounds);
+    viewport.startCutAnimation(spec);
+    const animation = viewport.cutAnimation;
+    if (animation) {
+      viewport.setCutAnimationProgress(1);
+      viewport.updateCutAnimation(animation.progressStarted + animation.progressDuration);
+      const p = animation.trailGeometry.attributes.position;
+      near(Math.hypot(p.getX(0) - p.getX(1), p.getY(0) - p.getY(1)), 4, 1e-5);
+      const glow = animation.glow.geometry.attributes.position;
+      const glowWidth = Math.hypot(glow.getX(0) - glow.getX(7), glow.getY(0) - glow.getY(7));
+      check(glowWidth > 4, 'glowing cut is not wider than the configured black mark');
+      const finished = viewport.finishCutAnimation();
+      viewport.updateCutAnimation(animation.progressStarted + 500);
+      viewport.updateCutAnimation(animation.returnStarted + 450);
+      await finished;
+    } else {
+      await viewport.finishCutAnimation();
+    }
+    const marks = viewport.cutMarks;
+    check(marks && marks.parent && marks.geometry.drawRange.count === 6, 'finished cut did not retain its marks');
+    const p = marks.geometry.attributes.position;
+    near(Math.hypot(p.getX(0) - p.getX(1), p.getY(0) - p.getY(1)), 4, 1e-5);
+    viewport.setPieces([{ positions:new Float32Array([0,0,0, 100,0,0, 0,100,10]) }], bounds, { frame:false });
+    check(viewport.cutMarks === marks && marks.parent, 'preview replacement removed marks before separation');
+    viewport.clearCutMarks();
+    check(!viewport.cutMarks && !marks.parent, 'cut marks were not cleared');
+  } finally { viewport.remove(); }
+});
+
+test('laser cut spawns dust ahead and lights it as the beam approaches', async () => {
+  const viewport = document.createElement('zknife-viewport');
+  viewport.style.cssText = 'position:fixed;left:-1000px;width:320px;height:240px';
+  document.body.append(viewport);
+  const bounds = { min:[0,0,0], max:[100,100,10] };
+  const spec = { bounds, graph: { points:[[0,50],[100,50]], edges:[{ a:0, b:1, knife:true }] } };
+  try {
+    viewport.setSourceMesh([{ positions: new Float32Array([0,0,0, 100,0,0, 0,100,10]) }], bounds);
+    viewport.startCutAnimation(spec);
+    const a = viewport.cutAnimation;
+    if (!a) return; // Reduced motion has no decorative effects.
+    viewport.setCutAnimationProgress(0.2);
+    viewport.updateCutAnimation(a.progressStarted + a.progressDuration);
+    const beam = a.beam.geometry.attributes.position;
+    const index = a.dustCount - 1, mote = a.dustSlots[index];
+    const positions = a.dustGeometry.attributes.position, colors = a.dustGeometry.attributes.color;
+    check(a.dustSlots.every((slot, i) => slot.active && colors.getX(i) > 0),
+      'initial motes were not illuminated around the laser');
+    const x = beam.getX(0) + 10, y = beam.getY(0);
+    Object.assign(mote, { baseX:x, baseY:y, x:0, y:0, speed:0, pathDistance:30 });
+    viewport.updateCutAnimation(a.progressStarted + a.progressDuration);
+    const initialLight = colors.getX(index);
+    viewport.updateCutAnimation(a.progressStarted + a.progressDuration + 10);
+    near(positions.getX(index), x, 1e-6);
+    near(positions.getY(index), y, 1e-6);
+    viewport.setCutAnimationProgress(0.3);
+    viewport.updateCutAnimation(a.progressStarted + a.progressDuration);
+    near(positions.getX(index), x, 1e-6);
+    check(colors.getX(index) > initialLight, 'dust did not brighten as the beam approached');
+    viewport.setCutAnimationProgress(0.7);
+    viewport.updateCutAnimation(a.progressStarted + a.progressDuration);
+    check(Math.hypot(positions.getX(index) - x, positions.getY(index) - y) > 30, 'distant mote was not replaced');
+    check(positions.getX(index) - beam.getX(0) > a.extent * 0.1 &&
+      positions.getX(index) - beam.getX(0) < a.extent * 0.12, 'new dust did not spawn ahead of the moving beam');
+    check(a.dustSlots.filter(slot => slot.active).length === a.dustCount, 'dust density dropped as the beam moved');
+    const lit = a.dustSlots.filter((slot, i) => colors.getX(i) > 0.01);
+    check(lit.length > a.dustCount / 4, 'moving beam did not illuminate a distributed dust field');
+  } finally { viewport.remove(); }
+});
+
+async function laserTestApp() {
+  const app = document.createElement('zknife-app');
+  app.style.cssText = 'position:fixed;left:-1500px;width:800px;height:600px';
+  document.body.append(app);
+  const waitFor = async predicate => {
+    const deadline = performance.now() + 30000;
+    while (!predicate()) {
+      if (performance.now() > deadline) throw new Error('laser cut setup timed out');
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
+  };
+  try {
+    await app.loadModelFile(new File([boxStl()], 'cube.stl'));
+    for (const [input, value] of [[app.bedWidthInput, '70'], [app.bedDepthInput, '40']]) {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles:true }));
+      input.dispatchEvent(new Event('change', { bubbles:true }));
+    }
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    return { app, waitFor };
+  } catch (error) {
+    app.remove();
+    throw error;
+  }
+}
+
+test('laser cut progress follows only current partition batches and cancellation restores the source', async () => {
+  const { app, waitFor } = await laserTestApp();
+  const viewport = app.viewport, client = app.geometryClient;
+  const originalCut = client.cut, originalProgress = viewport.setCutAnimationProgress;
+  const progress = [];
+  let pending, rejectCut;
+  try {
+    client.cut = options => {
+      pending = options;
+      return new Promise((resolve, reject) => { rejectCut = reject; });
+    };
+    viewport.setCutAnimationProgress = value => {
+      progress.push(value);
+      originalProgress.call(viewport, value);
+    };
+    const position = viewport.camera.position.clone(), target = viewport.controls.target.clone();
+    const nearPlane = viewport.camera.near, farPlane = viewport.camera.far;
+    const cut = app.cut();
+    await waitFor(() => pending);
+    const overlay = app.cutProgress, bar = app.cutProgressBar;
+    const workspace = viewport.getBoundingClientRect(), overlayRect = overlay.getBoundingClientRect();
+    check(!overlay.hidden && app.progress.hidden, 'cut progress did not move out of the sidebar');
+    check(overlayRect.left >= workspace.left && overlayRect.right <= workspace.right &&
+      overlayRect.top >= workspace.top && overlayRect.bottom <= workspace.bottom, 'cut progress is outside the viewport');
+    const report = (stage, completed, total) => pending.onProgress({ stage, completed, total });
+    report('partitioning-source', 2, 10);
+    near(bar.value, 0.2, 1e-9);
+    check(app.cutProgressMessage.textContent.includes('Partitioning'), 'cut overlay did not show the current stage');
+    check(app.cutProgressCount.textContent === '2 / 10', 'progress counts are not separate from the stage');
+    const messageRect = app.cutProgressMessage.getBoundingClientRect(), countRect = app.cutProgressCount.getBoundingClientRect();
+    check(messageRect.right <= countRect.left && Math.abs(messageRect.top - countRect.top) < 1,
+      'progress status and counts are not on one line');
+    report('constructing-caps', 9, 10);
+    report('partitioning-source', 7, undefined);
+    check(app.cutProgressCount.textContent === '7', 'missing total did not clear the previous count');
+    report('partitioning-source', NaN, 10);
+    report('partitioning-source', 1, 10);
+    report('partitioning-source', 50, 10);
+    check(progress.length === 3, `unexpected trace updates: ${progress}`);
+    near(progress[0], 0.2, 1e-9);
+    near(progress[1], 0.2, 1e-9);
+    near(progress[2], 1, 1e-9);
+    app.invalidateInputs();
+    check(overlay.hidden, 'cancelled cut left progress over the viewport');
+    report('partitioning-source', 5, 10);
+    check(progress.length === 3, 'stale progress advanced the trace');
+    rejectCut(new Error('cancelled worker'));
+    await cut;
+    check(!app.state.cutResult && !app.state.isCutting, 'cancelled cut published a result');
+    near(viewport.camera.position.distanceTo(position), 0, 1e-8);
+    near(viewport.controls.target.distanceTo(target), 0, 1e-8);
+    near(viewport.camera.near, nearPlane, 1e-8);
+    near(viewport.camera.far, farPlane, 1e-8);
+    check(viewport.controls.enabled, 'cancellation did not restore orbit controls');
+  } finally {
+    client.cut = originalCut;
+    viewport.setCutAnimationProgress = originalProgress;
+    app.remove();
+  }
+});
+
+test('laser cut waits for return before publishing and ignores a cancelled finish', async () => {
+  const { app, waitFor } = await laserTestApp();
+  const viewport = app.viewport, client = app.geometryClient;
+  const originalCut = client.cut, originalFinish = viewport.finishCutAnimation;
+  let releaseFinish, enteredFinish = false;
+  try {
+    client.cut = async ({ spec }) => ({
+      revision: spec.revision, modelId: spec.modelId, status: 'removed-all',
+      pieces: [], input: app.state.sourceMetadata,
+      cut: { exportable: false, pathReports: [], validation: { localSeams: 'passed' } }, warnings: [],
+    });
+    viewport.finishCutAnimation = () => {
+      enteredFinish = true;
+      return new Promise(resolve => { releaseFinish = resolve; });
+    };
+    const cut = app.cut();
+    await waitFor(() => enteredFinish);
+    check(!app.state.cutResult && viewport.pieceMeshes.length === 0, 'result appeared before visual return');
+    app.invalidateInputs();
+    releaseFinish();
+    await cut;
+    check(!app.state.cutResult && viewport.pieceMeshes.length === 0, 'cancelled finish published a stale result');
+  } finally {
+    client.cut = originalCut;
+    viewport.finishCutAnimation = originalFinish;
+    app.remove();
+  }
+});
+
+test('laser cut worker failure restores interaction and allows another cut', async () => {
+  const { app, waitFor } = await laserTestApp();
+  const viewport = app.viewport, client = app.geometryClient;
+  const originalCut = client.cut, originalSetPieces = viewport.setPieces, originalSetSpacing = viewport.setSpacing;
+  const renderer = viewport.focusRenderer, setBloomEnabled = renderer.setBloomEnabled;
+  const bloomChanges = [];
+  renderer.setBloomEnabled = function (enabled) {
+    bloomChanges.push(enabled);
+    return setBloomEnabled.call(this, enabled);
+  };
+  let previewSeen = false;
+  const position = viewport.camera.position.clone(), target = viewport.controls.target.clone();
+  try {
+    client.cut = async () => { throw new Error('controlled laser worker failure'); };
+    await app.cut();
+    check(!app.state.cutResult && !app.state.isCutting, 'failed cut left a result or active request');
+    near(viewport.camera.position.distanceTo(position), 0, 1e-8);
+    near(viewport.controls.target.distanceTo(target), 0, 1e-8);
+    check(viewport.controls.enabled && viewport.overlayGroup.visible, 'failed cut did not restore interaction and overlay');
+    check(bloomChanges.at(-1) !== true, 'failed cut left bloom enabled');
+    check(!viewport.cutMarks, 'failed cut left black marks');
+    client.cut = originalCut;
+    viewport.setPieces = function (...args) {
+      check(!this.cutAnimation, 'pieces appeared before the laser returned');
+      near(this.camera.position.distanceTo(position), 0, 1e-8);
+      near(this.controls.target.distanceTo(target), 0, 1e-8);
+      check(this.cutMarks?.parent, 'marks disappeared before preview replacement');
+      previewSeen = true;
+      const result = originalSetPieces.apply(this, args);
+      check(this.cutMarks?.parent, 'preview replacement removed cut marks');
+      return result;
+    };
+    viewport.setSpacing = function (amount) {
+      if (amount > 0) check(!this.cutMarks, 'cut marks survived the start of separation');
+      return originalSetSpacing.call(this, amount);
+    };
+    await app.cut();
+    check(app.state.cutResult?.status === 'cut', 'subsequent cut failed');
+    check(previewSeen, 'successful cut did not show region previews');
+    await waitFor(() => app.spacingAnimationFrame === null);
+    near(app.state.regionSpacing, 5, 1e-9);
+  } finally {
+    client.cut = originalCut;
+    viewport.setPieces = originalSetPieces;
+    viewport.setSpacing = originalSetSpacing;
+    renderer.setBloomEnabled = setBloomEnabled;
+    app.remove();
+  }
+});
+
 test('new cuts animate to 5% spacing and respect later user adjustments', async () => {
   const app = document.createElement('zknife-app');
   app.style.cssText = 'position:fixed;left:-1500px;width:800px;height:600px';
@@ -223,6 +631,7 @@ test('new cuts animate to 5% spacing and respect later user adjustments', async 
   };
   try {
     await app.loadModelFile(new File([boxStl()], 'cube.stl'));
+    const sourceColor = app.viewport.meshGroup.children[0].material.color.getHex();
     for (const [input, value] of [[app.bedWidthInput, '70'], [app.bedDepthInput, '40']]) {
       input.value = value;
       input.dispatchEvent(new Event('input', { bubbles:true }));
@@ -238,11 +647,20 @@ test('new cuts animate to 5% spacing and respect later user adjustments', async 
     near(app.state.regionSpacing, 5, 1e-9);
     near(app.viewport.spacingAmount, 0.05, 1e-9);
     check(app.regionSpacingInput.value === '5' && app.regionSpacingValue.textContent === '5%', 'spacing control is not synchronized');
+    const colorToggle = app.colorRegionsInput;
+    check(!colorToggle.checked, 'region colors are enabled by default');
+    check(app.viewport.pieceMeshes.every(mesh => mesh.material.color.getHex() === sourceColor),
+      'uncolored regions do not match the source');
+    colorToggle.click();
+    check(colorToggle.checked && new Set(app.viewport.pieceMeshes.map(mesh => mesh.material.color.getHex())).size > 1,
+      'color toggle did not distinguish regions');
     const piece = app.viewport.pieceMeshes[0];
     near(piece.position.x, piece.userData.spacingOffset.x * 0.05, 1e-9);
     near(piece.position.y, piece.userData.spacingOffset.y * 0.05, 1e-9);
 
     await app.cut();
+    check(colorToggle.checked && new Set(app.viewport.pieceMeshes.map(mesh => mesh.material.color.getHex())).size > 1,
+      'region colors were lost on a subsequent cut');
     if (!app.viewport.reducedMotion.matches) {
       await waitFor(() => app.state.regionSpacing > 0 && app.state.regionSpacing < 5);
     }
@@ -255,6 +673,11 @@ test('new cuts animate to 5% spacing and respect later user adjustments', async 
     app.viewSourceButton.click();
     app.viewRegionsButton.click();
     await waitFor(() => !app.state.showingSource && app.viewport.pieceMeshes.length === app.state.pieces.length);
+    check(new Set(app.viewport.pieceMeshes.map(mesh => mesh.material.color.getHex())).size > 1,
+      'region colors were lost after switching views');
+    colorToggle.click();
+    check(!colorToggle.checked && app.viewport.pieceMeshes.every(mesh => mesh.material.color.getHex() === sourceColor),
+      'disabling region colors did not restore the source color');
     near(app.state.regionSpacing, 40, 1e-9);
     near(app.viewport.spacingAmount, 0.4, 1e-9);
   } finally { app.remove(); }

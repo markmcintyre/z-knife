@@ -81,7 +81,19 @@ export class ZKnifeApp extends HTMLElement {
           grid-template-columns: minmax(260px, min(var(--sidebar-width, 380px), calc(100% - 360px))) minmax(0, 1fr);
           height: 100%; min-height: 0;
         }
-        zknife-viewport { grid-column: 2; grid-row: 1; min-width: 0; min-height: 0; }
+        .viewport-area { grid-column: 2; grid-row: 1; position: relative; min-width: 0; min-height: 0; }
+        zknife-viewport { width: 100%; height: 100%; }
+        .cut-progress {
+          position: absolute; z-index: 1; bottom: 80px; left: 50%; transform: translateX(-50%);
+          width: min(420px, calc(100% - 32px)); padding: 10px 14px;
+          border: 1px solid #52616e; border-radius: 9px; background: #19212bf2;
+          box-shadow: 0 6px 20px #0008; color: #eef3f6; pointer-events: none;
+          font-size: 13px; line-height: 1.4; overflow-wrap: anywhere;
+        }
+        .cut-progress-row { display: flex; align-items: baseline; gap: 12px; min-width: 0; white-space: nowrap; }
+        .cut-progress-message { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        .cut-progress-count { flex: 0 1 auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; text-align: right; font-variant-numeric: tabular-nums; }
+        .cut-progress .progress { display: block; margin-top: 8px; }
         .view-switch {
           grid-column: 2; grid-row: 1; z-index: 2; align-self: start; justify-self: start;
           display: inline-flex; gap: 2px; margin: 16px 0 0 20px; padding: 3px;
@@ -240,6 +252,13 @@ export class ZKnifeApp extends HTMLElement {
         .results-panel label { color: #443c4c; }
         .results-panel .input-note, .results-panel .hint { color: #625969; }
         .results-panel input[type="range"] { accent-color: #8a5eb2; }
+        .results-panel .color-regions { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; cursor: pointer; }
+        .color-regions input { appearance: none; flex: none; width: 36px; height: 20px; margin: 0; border: 1px solid #a99bb2; border-radius: 999px; background: #d9d1df; cursor: pointer; }
+        .color-regions input::before { content: ''; display: block; width: 14px; height: 14px; margin: 2px; border-radius: 50%; background: #fff; transition: transform 150ms; }
+        .color-regions input:checked { border-color: #8a5eb2; background: #8a5eb2; }
+        .color-regions input:checked::before { transform: translateX(16px); }
+        .color-regions input:focus-visible { outline: 2px solid #704493; outline-offset: 2px; }
+        .color-regions input:disabled { opacity: .5; cursor: not-allowed; }
         .results-panel button { border-color: #cfc5d6; background: #fff; color: #302836; }
         .results-panel button:hover:not(:disabled) { background: #f0e8f7; border-color: #9470b2; }
         .results-panel button:disabled { opacity: 1; border-color: #ddd4e4; background: #e9e3ed; color: #716579; }
@@ -318,7 +337,7 @@ export class ZKnifeApp extends HTMLElement {
           :host { height: auto; min-height: 100dvh; }
           .layout { display: flex; flex-direction: column; min-height: 100dvh; }
           .sidebar-resizer { display: none; }
-          zknife-viewport { height: 50vh; min-height: 360px; }
+          .viewport-area { height: 50vh; min-height: 360px; }
           .results-panel { position: static; align-self: center; width: calc(100% - 24px); max-height: 320px; margin: 12px; padding: 10px; gap: 7px; }
           .view-switch { position: absolute; top: 16px; left: 16px; margin: 0; }
           .layout { position: relative; }
@@ -330,7 +349,13 @@ export class ZKnifeApp extends HTMLElement {
         @media (prefers-reduced-motion: reduce) { button, .file-picker { transition: none; } }
       </style>
       <div class="layout">
-        <zknife-viewport></zknife-viewport>
+        <div class="viewport-area">
+          <zknife-viewport></zknife-viewport>
+          <div id="cutProgress" class="cut-progress" hidden>
+            <div class="cut-progress-row" aria-hidden="true"><span id="cutProgressMessage" class="cut-progress-message"></span><span id="cutProgressCount" class="cut-progress-count"></span></div>
+            <progress id="cutProgressBar" class="progress" aria-label="Cutting progress"></progress>
+          </div>
+        </div>
         <div class="sidebar-resizer" role="separator" tabindex="0" title="Drag to resize sidebar" aria-label="Resize sidebar" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin="260" aria-valuemax="640" aria-valuenow="380"></div>
         <div class="view-switch" role="group" aria-label="Workspace view">
           <button id="viewSource" type="button" aria-pressed="true" disabled>Source</button>
@@ -345,6 +370,7 @@ export class ZKnifeApp extends HTMLElement {
           <label class="stack" for="regionSpacing"><span class="spacing-heading"><span>Region spacing</span><output id="regionSpacingValue" for="regionSpacing">0%</output></span>
             <input id="regionSpacing" type="range" min="0" max="100" step="1" value="0" disabled />
           </label>
+          <label class="color-regions" for="colorRegions"><span>Color regions</span><input id="colorRegions" type="checkbox" disabled /></label>
           <ul id="pieces" class="pieces" aria-label="Cut regions"></ul>
         </section>
         <aside id="sidebar" aria-label="Cut setup">
@@ -402,8 +428,8 @@ export class ZKnifeApp extends HTMLElement {
               <details>
                 <summary>Advanced settings</summary>
                 <div class="details-body">
-                  <label class="stack">Clearance (mm)<input id="clearance" type="number" step="0.05" min="0" value="0.1" /></label>
-                  <p class="hint">Clearance removes material around the cut. Use 0 to keep all material.</p>
+                  <label class="stack">Cut width (mm)<input id="clearance" type="number" step="0.05" min="0" value="0.1" /></label>
+                  <p class="hint">Cut width removes material around the cut. Use 0 to keep all material.</p>
                   <section class="advanced-group" aria-labelledby="positionTitle">
                     <h3 id="positionTitle">Position &amp; scale</h3>
                     <div class="grid-3">
@@ -528,6 +554,10 @@ export class ZKnifeApp extends HTMLElement {
       }
     });
     this.progress = this.shadowRoot.querySelector('#progress');
+    this.cutProgress = this.shadowRoot.querySelector('#cutProgress');
+    this.cutProgressMessage = this.shadowRoot.querySelector('#cutProgressMessage');
+    this.cutProgressCount = this.shadowRoot.querySelector('#cutProgressCount');
+    this.cutProgressBar = this.shadowRoot.querySelector('#cutProgressBar');
     this.generatedOptions = this.shadowRoot.querySelector('#generatedOptions');
     this.svgOptions = this.shadowRoot.querySelector('#svgOptions');
     this.svgFileName = this.shadowRoot.querySelector('#svgFileName');
@@ -593,6 +623,7 @@ export class ZKnifeApp extends HTMLElement {
     this.exportAllButton = this.shadowRoot.querySelector('#exportAll');
     this.exportSelectedButton = this.shadowRoot.querySelector('#exportSelected');
     this.regionSpacingInput = this.shadowRoot.querySelector('#regionSpacing');
+    this.colorRegionsInput = this.shadowRoot.querySelector('#colorRegions');
     this.regionSpacingValue = this.shadowRoot.querySelector('#regionSpacingValue');
     this.shadowRoot.querySelector('#stl').addEventListener('change', (event) => {
       const file = event.target.files?.[0];
@@ -626,6 +657,9 @@ export class ZKnifeApp extends HTMLElement {
       this.cancelSpacingAnimation();
       this.setRegionSpacing(Number(this.regionSpacingInput.value));
       if (this.state.showingSource) this.showPiecesView();
+    });
+    this.colorRegionsInput.addEventListener('change', () => {
+      this.viewport.setPieceColors(this.colorRegionsInput.checked);
     });
     this.viewport.addEventListener('svgtransformchange', (event) => this.applySvgTransform(event.detail.transform, { dragging: true }));
     this.viewport.addEventListener('pieceselect', (event) => this.selectPiece(event.detail.index));
@@ -717,6 +751,7 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   closeWorkspace() {
+    this.viewport.cancelCutAnimation();
     this.cancelSpacingAnimation();
     this.inputRevision++;
     this.activeRequest = null;
@@ -749,6 +784,7 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   setRegionSpacing(value) {
+    if (value > 0) this.viewport.clearCutMarks();
     this.state.regionSpacing = value;
     const displayed = Math.round(value);
     this.regionSpacingInput.value = String(displayed);
@@ -783,6 +819,7 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   invalidateInputs({ replacement = false, preserveOverlay = false } = {}) {
+    this.viewport.cancelCutAnimation();
     const hadResult = Boolean(this.state.cutResult);
     this.inputRevision++;
     this.activeRequest = null;
@@ -798,6 +835,7 @@ export class ZKnifeApp extends HTMLElement {
     this.state.isPreparing = false;
     this.state.isCutting = false;
     this.progress.hidden = true;
+    this.cutProgress.hidden = true;
     this.disposePieces();
     if (replacement || !preserveOverlay) this.viewport.setPreparedCut(null);
     if (replacement) this.viewport.cancelOverlayInteraction();
@@ -831,11 +869,18 @@ export class ZKnifeApp extends HTMLElement {
     this.status.textContent = message;
   }
 
-  setProgress(message, fraction) {
-    this.progress.hidden = false;
-    if (Number.isFinite(fraction)) this.progress.value = Math.max(0, Math.min(1, fraction));
-    else this.progress.removeAttribute('value');
-    this.setStatus(message);
+  setProgress(message, fraction, count = '') {
+    const cutting = this.activeRequest?.kind === 'cut';
+    this.progress.hidden = cutting;
+    this.cutProgress.hidden = !cutting;
+    const progress = cutting ? this.cutProgressBar : this.progress;
+    if (cutting) {
+      this.cutProgressMessage.textContent = message;
+      this.cutProgressCount.textContent = count;
+    }
+    if (Number.isFinite(fraction)) progress.value = Math.max(0, Math.min(1, fraction));
+    else progress.removeAttribute('value');
+    this.setStatus(count ? `${message} ${count}` : message);
   }
 
 
@@ -867,7 +912,7 @@ export class ZKnifeApp extends HTMLElement {
     const value = this.clearanceInput.value.trim();
     const clearance = Number(value);
     if (!value || !Number.isFinite(clearance) || clearance < 0) {
-      throw new Error('Clearance must be a non-negative number.');
+      throw new Error('Cut width must be a non-negative number.');
     }
     return clearance;
   }
@@ -1205,37 +1250,42 @@ export class ZKnifeApp extends HTMLElement {
       this.activeOperationId = operation.operationId;
       if (this.viewport.pieceMeshes.length || !this.viewport.meshGroup.children.length) this.displaySource();
       this.viewport.setPreparedCut(spec);
+      this.viewport.startCutAnimation(spec);
       const stages = {
-        initializing: 'Starting cutting worker…',
-        'initializing-storage': 'Preparing temporary storage…',
-        'indexing-cut': 'Indexing finite cutting boundaries…',
-        'initializing-gpu': 'Initializing WebGPU…',
-        'partitioning-source': 'Partitioning the model surface…',
-        'constructing-caps': 'Closing local cut seams…',
+        initializing: 'Starting worker…',
+        'initializing-storage': 'Preparing storage…',
+        'indexing-cut': 'Indexing cuts…',
+        'initializing-gpu': 'Starting GPU…',
+        'partitioning-source': 'Partitioning…',
+        'constructing-caps': 'Closing seams…',
         serializing: 'Preparing STL files…',
-        publishing: 'Publishing cut regions…',
+        publishing: 'Publishing regions…',
       };
-      const workload = {};
+      let traceProgress = 0;
       const result = await this.geometryClient.cut({
         file: this.state.sourceFile,
         modelTransform: this.state.modelTransform,
         spec,
         ...operation,
-        onProgress: ({ stage, completed, total, counts: reportedCounts }) => {
-          if (reportedCounts && typeof reportedCounts === 'object') Object.assign(workload, reportedCounts);
+        onProgress: ({ stage, completed, total }) => {
+          if (this.isCurrent(request) && stage === 'partitioning-source'
+              && Number.isFinite(completed) && completed >= 0
+              && Number.isFinite(total) && total > 0) {
+            traceProgress = Math.max(traceProgress, Math.min(completed / total, 1));
+            this.viewport.setCutAnimationProgress(traceProgress);
+          }
           if (this.isCurrent(request) && stages[stage]) {
-            const records = Number.isSafeInteger(completed) && completed >= 0
-              ? ` (${completed.toLocaleString()}${Number.isSafeInteger(total) && total > 0 ? ` / ${total.toLocaleString()}` : ''})` : '';
-            const figures = [['source', workload.sourceVisits], ['candidates', workload.candidateTriangles],
-              ['affected', workload.splitTriangles], ['seams', workload.seamEdges]]
-              .filter(([, value]) => Number.isSafeInteger(value) && value >= 0).map(([label, value]) => `${label} ${value.toLocaleString()}`).join(' · ');
-            this.setProgress(`${stages[stage]}${records}${figures ? ` — ${figures}` : ''}`, Number.isSafeInteger(total) && total > 0 ? completed / total : undefined);
+            const count = Number.isSafeInteger(completed) && completed >= 0
+              ? `${completed.toLocaleString()}${Number.isSafeInteger(total) && total > 0 ? ` / ${total.toLocaleString()}` : ''}` : '';
+            this.setProgress(stages[stage], Number.isSafeInteger(total) && total > 0 ? completed / total : undefined, count);
           }
         },
       });
       if (!this.isCurrent(request)) return;
       if (result.revision !== request.revision || result.modelId !== request.modelId) throw new Error('Cut result identity does not match the applied inputs.');
       if (result.pieces.length && (!result.cut.exportable || result.cut.validation?.localSeams !== 'passed')) throw new Error('Worker did not complete local seam checks.');
+      await this.viewport.finishCutAnimation();
+      if (!this.isCurrent(request)) return;
       this.setProgress('Preparing region previews…');
       this.viewport.setPreparedCut(null);
       this.activeOperationId = null;
@@ -1274,12 +1324,14 @@ export class ZKnifeApp extends HTMLElement {
       this.setStatus(`${outcome}${pathText}${warnings}`, result.warnings.length ? 'warning' : 'ok');
     } catch (error) {
       if (!this.isCurrent(request)) return;
+      this.viewport.cancelCutAnimation();
       if (this.activeOperationId && this.workspaceSession) {
         const operationId = this.activeOperationId;
         this.activeOperationId = null;
         try { await this.workspaceSession.discard(operationId); }
         catch (cleanupError) { console.error('Failed to clean temporary storage:', cleanupError); }
       }
+      if (!this.isCurrent(request)) return;
       this.disposePieces();
       this.viewport.setPreparedCut(spec);
       this.renderPieces();
@@ -1287,6 +1339,7 @@ export class ZKnifeApp extends HTMLElement {
     } finally {
       if (this.isCurrent(request)) {
         this.progress.hidden = true;
+        this.cutProgress.hidden = true;
         this.activeRequest = null;
         this.state.isCutting = false;
         this.renderPieces();
@@ -1350,7 +1403,7 @@ export class ZKnifeApp extends HTMLElement {
         for (const piece of pieces) {
           meshes.push(await readPiecePreview(piece, count => {
             completed += count;
-            if (this.activeRequest && generation === this.previewGeneration && pieces === this.state.pieces) this.setProgress(`Preparing region previews… (${completed.toLocaleString()} / ${total.toLocaleString()} triangles)`, total ? completed / total : undefined);
+            if (this.activeRequest && generation === this.previewGeneration && pieces === this.state.pieces) this.setProgress('Preparing previews…', total ? completed / total : undefined, `${completed.toLocaleString()} / ${total.toLocaleString()}`);
           }));
           if (generation !== this.previewGeneration || pieces !== this.state.pieces) return;
         }
@@ -1362,6 +1415,7 @@ export class ZKnifeApp extends HTMLElement {
       return true;
     } catch (error) {
       if (generation === this.previewGeneration) {
+        this.viewport.clearCutMarks();
         this.state.showingSource = true;
         this.updateActions();
         this.reportError(error);
@@ -1390,6 +1444,7 @@ export class ZKnifeApp extends HTMLElement {
     this.exportAllButton.disabled = !canExport || busy;
     this.exportSelectedButton.disabled = !hasSelected || !canExport || busy;
     this.regionSpacingInput.disabled = !canPreview || busy;
+    this.colorRegionsInput.disabled = !canPreview || busy;
     this.regionSpacingInput.value = String(Math.round(this.state.regionSpacing));
     this.regionSpacingValue.textContent = `${Math.round(this.state.regionSpacing)}%`;
   }

@@ -2,8 +2,20 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { FocusRenderer } from './focus-renderer.js';
 
+const MODEL_COLOR = 0xd8d2c6;
 const PIECE_COLORS = [0x56b6c2, 0xc678dd, 0x98c379, 0xe5c07b, 0xe06c75, 0x61afef, 0xd19a66, 0xabb2bf];
 const INSPECTION_TRANSITION_MS = 350;
+const CUT_ENTRANCE_MS = 1200;
+
+function sparkHeight(time, velocity, gravity) {
+  for (let bounce = 0; bounce < 4; bounce++) {
+    const flight = 2 * velocity / gravity;
+    if (time <= flight) return Math.max(0, velocity * time - gravity * time * time / 2);
+    time -= flight;
+    velocity *= 0.65;
+  }
+  return 0;
+}
 
 export class ZKnifeViewport extends HTMLElement {
   constructor() {
@@ -114,6 +126,7 @@ export class ZKnifeViewport extends HTMLElement {
     this.overlayTransform = { offsetX: 0, offsetY: 0, scale: 1 };
 
     this.pieceMeshes = [];
+    this.pieceColorsEnabled = false;
     this.selectedPieceIndex = null;
     this.visualPieceIndex = null;
     this.inspectionTransition = null;
@@ -131,6 +144,22 @@ export class ZKnifeViewport extends HTMLElement {
     this.spacingAmount = 0;
     this.bounds = null;
     this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.cutAnimation = null;
+    this.cutMarks = null;
+    this.pendingCutSpec = null;
+    this.handleCutMotionChange = () => {
+      if (this.reducedMotion.matches && this.cutAnimation) {
+        const { spec, finishing } = this.cutAnimation;
+        if (finishing) this.completeCutAnimation();
+        else {
+          this.cancelCutAnimation();
+          this.pendingCutSpec = spec;
+        }
+      }
+    };
+    this.handleCutVisibilityChange = () => {
+      if (document.hidden && this.cutAnimation?.finishing) this.completeCutAnimation();
+    };
     this.animate = this.animate.bind(this);
     this.handlePointerDown = this.handlePointerDown.bind(this);
     this.handlePointerMove = this.handlePointerMove.bind(this);
@@ -150,6 +179,8 @@ export class ZKnifeViewport extends HTMLElement {
     this.canvas.addEventListener('lostpointercapture', this.handlePointerUp);
     this.canvas.addEventListener('wheel', this.handleWheel, { passive: false });
     window.addEventListener('keydown', this.handleKeyDown);
+    this.reducedMotion.addEventListener('change', this.handleCutMotionChange);
+    document.addEventListener('visibilitychange', this.handleCutVisibilityChange);
     this.animate();
   }
 
@@ -163,6 +194,8 @@ export class ZKnifeViewport extends HTMLElement {
     this.canvas.removeEventListener('lostpointercapture', this.handlePointerUp);
     this.canvas.removeEventListener('wheel', this.handleWheel);
     window.removeEventListener('keydown', this.handleKeyDown);
+    this.reducedMotion.removeEventListener('change', this.handleCutMotionChange);
+    document.removeEventListener('visibilitychange', this.handleCutVisibilityChange);
     this.clearAll();
     this.focusRenderer.dispose();
     this.renderer.dispose();
@@ -190,6 +223,7 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   setSourceMesh(chunks, bounds, { frame = true, modelTransform = null } = {}) {
+    this.cancelCutAnimation();
     this.setPieceSelection(null, { immediate: true });
     this.focusRenderer.invalidate();
     this.clearGroup(this.meshGroup);
@@ -203,7 +237,7 @@ export class ZKnifeViewport extends HTMLElement {
       geometry.setAttribute('position', new THREE.BufferAttribute(mesh.positions, 3));
       geometry.computeBoundingBox();
       geometry.computeBoundingSphere();
-      const material = new THREE.MeshStandardMaterial({ color: 0x8aa4c8, roughness: 0.58, metalness: 0.05, flatShading: true });
+      const material = new THREE.MeshStandardMaterial({ color: MODEL_COLOR, emissive: MODEL_COLOR, emissiveIntensity: 0.25, roughness: 0.58, metalness: 0.05, flatShading: true });
       const displayMesh = new THREE.Mesh(geometry, material);
       if (modelTransform) {
         const { scaleX, scaleY, centerX, centerY } = modelTransform;
@@ -236,9 +270,11 @@ export class ZKnifeViewport extends HTMLElement {
     const modelCenter = this.boundsCenter(bounds);
 
     geometries.forEach((geometry, index) => {
-      const color = PIECE_COLORS[index % PIECE_COLORS.length];
+      const color = this.pieceColorsEnabled ? PIECE_COLORS[index % PIECE_COLORS.length] : MODEL_COLOR;
       const material = new THREE.MeshStandardMaterial({
         color,
+        emissive: color,
+        emissiveIntensity: 0.25,
         roughness: 0.55,
         metalness: 0.04,
         flatShading: true,
@@ -254,6 +290,17 @@ export class ZKnifeViewport extends HTMLElement {
     });
     this.emptyState.hidden = pieces.length > 0;
     if (frame) this.frameBounds(bounds);
+  }
+
+  setPieceColors(enabled) {
+    this.pieceColorsEnabled = Boolean(enabled);
+    for (const [index, piece] of this.pieceMeshes.entries()) {
+      const color = this.pieceColorsEnabled ? PIECE_COLORS[index % PIECE_COLORS.length] : MODEL_COLOR;
+      piece.userData.baseColor = color;
+      piece.material.color.setHex(color);
+      piece.material.emissive.setHex(color);
+    }
+    this.focusRenderer.invalidate();
   }
 
   setPieceVisibility(index, visible) {
@@ -406,6 +453,531 @@ export class ZKnifeViewport extends HTMLElement {
     }
   }
 
+  createCutTrail(spec) {
+    const size = new THREE.Vector3().fromArray(spec.bounds.max).sub(new THREE.Vector3().fromArray(spec.bounds.min));
+    const extent = Math.max(size.x, size.y, size.z, 1);
+    const width = Number.isFinite(spec.clearance) && spec.clearance > 0 ? spec.clearance : extent * 0.001;
+    const segments = [];
+    let total = 0;
+    for (const edge of spec.graph.edges) {
+      if (!edge.knife) continue;
+      const a = spec.graph.points[edge.a], b = spec.graph.points[edge.b];
+      if (!a || !b) continue;
+      const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      if (!Number.isFinite(length) || length === 0) continue;
+      segments.push({ a, b, length, start: total });
+      total += length;
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segments.length * 18), 3).setUsage(THREE.DynamicDrawUsage));
+    geometry.setDrawRange(0, 0);
+    const core = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+      color: 0x000000, depthWrite: false, side: THREE.DoubleSide,
+    }));
+    core.frustumCulled = false;
+    return { segments, total, width, z: this.overlayZ(spec.bounds), trailGeometry: geometry, core };
+  }
+
+  updateCutTrail(trail, fraction) {
+    const positions = trail.trailGeometry.attributes.position;
+    const distance = trail.total * fraction;
+    let count = 0, endpoint = null;
+    for (const segment of trail.segments) {
+      if (distance <= segment.start) break;
+      const t = Math.min(1, (distance - segment.start) / segment.length);
+      const x = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t);
+      const y = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t);
+      const dx = -(segment.b[1] - segment.a[1]) / segment.length * trail.width / 2;
+      const dy = (segment.b[0] - segment.a[0]) / segment.length * trail.width / 2;
+      const ax = segment.a[0], ay = segment.a[1], z = trail.z;
+      positions.setXYZ(count++, ax + dx, ay + dy, z);
+      positions.setXYZ(count++, ax - dx, ay - dy, z);
+      positions.setXYZ(count++, x + dx, y + dy, z);
+      positions.setXYZ(count++, x + dx, y + dy, z);
+      positions.setXYZ(count++, ax - dx, ay - dy, z);
+      positions.setXYZ(count++, x - dx, y - dy, z);
+      endpoint = { x, y };
+    }
+    positions.needsUpdate = true;
+    trail.trailGeometry.setDrawRange(0, count);
+    return endpoint;
+  }
+
+  clearCutMarks() {
+    if (!this.cutMarks) return;
+    this.cutMarks.removeFromParent();
+    this.cutMarks.geometry.dispose();
+    this.cutMarks.material.dispose();
+    this.cutMarks = null;
+    this.focusRenderer.invalidate();
+  }
+
+  retainCutTrail(trail) {
+    this.clearCutMarks();
+    this.updateCutTrail(trail, 1);
+    trail.core.removeFromParent();
+    this.scene.add(trail.core);
+    this.cutMarks = trail.core;
+    this.focusRenderer.invalidate();
+  }
+
+
+  startCutAnimation(spec) {
+    this.cancelCutAnimation();
+    this.dismissInspection();
+    this.setPieceSelection(null, { immediate: true });
+    this.cancelOverlayInteraction();
+    this.cancelPiecePointer();
+    if (this.reducedMotion.matches) {
+      this.pendingCutSpec = spec;
+      return;
+    }
+
+    // Consume pending orbit damping without moving the view at the start.
+    const initialPosition = this.camera.position.clone();
+    const initialQuaternion = this.camera.quaternion.clone();
+    const initialTarget = this.controls.target.clone();
+    const damping = this.controls.enableDamping;
+    this.controls.enableDamping = false;
+    this.controls.update();
+    this.controls.enableDamping = damping;
+    this.camera.position.copy(initialPosition);
+    this.camera.quaternion.copy(initialQuaternion);
+    this.controls.target.copy(initialTarget);
+    const center = this.boundsCenter(spec.bounds);
+    const size = new THREE.Vector3().fromArray(spec.bounds.max).sub(new THREE.Vector3().fromArray(spec.bounds.min));
+    const extent = Math.max(size.x, size.y, size.z, 1);
+    const plateWidth = Math.max(size.x * 1.2, extent * 0.01);
+    const plateHeight = Math.max(size.y * 1.2, extent * 0.01);
+    const plateDepth = extent * 0.015;
+    const pivot = new THREE.Group();
+    pivot.position.copy(center);
+    const content = new THREE.Group();
+    content.position.copy(center).negate();
+    pivot.add(content);
+    this.scene.add(pivot);
+    this.scene.remove(this.meshGroup);
+    content.add(this.meshGroup);
+
+    const plate = new THREE.Mesh(
+      new THREE.BoxGeometry(plateWidth, plateHeight, plateDepth),
+      new THREE.MeshStandardMaterial({ color: 0x48515b, metalness: 0.8, roughness: 0.38, transparent: true, opacity: 0 }),
+    );
+    plate.position.set(center.x - plateWidth * 1.2, center.y, spec.bounds.min[2] - plateDepth * 0.6);
+    content.add(plate);
+
+    const { segments, total, width, z, trailGeometry, core } = this.createCutTrail(spec);
+    const gaps = [];
+    for (let i = 1; i < segments.length; i++) {
+      const previous = segments[i - 1], next = segments[i];
+      if (previous.b[0] !== next.a[0] || previous.b[1] !== next.a[1]) {
+        gaps.push({ distance: next.start, next: next.a });
+      }
+    }
+    const heatCells = [];
+    for (const segment of segments) {
+      for (let i = 0; i < 12; i++) {
+        heatCells.push({ segment, start: segment.start + segment.length * i / 12,
+          end: segment.start + segment.length * (i + 1) / 12, born: null });
+      }
+    }
+    const glowGeometry = new THREE.BufferGeometry();
+    glowGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(heatCells.length * 36), 3).setUsage(THREE.DynamicDrawUsage));
+    glowGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(heatCells.length * 36), 3).setUsage(THREE.DynamicDrawUsage));
+    glowGeometry.setDrawRange(0, 0);
+    const glow = new THREE.Mesh(glowGeometry, new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending,
+      depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+    }));
+    glow.layers.enable(31);
+    core.frustumCulled = false;
+    glow.frustumCulled = false;
+    content.add(glow, core);
+    const beamGeometry = new THREE.BufferGeometry();
+    beamGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3).setUsage(THREE.DynamicDrawUsage));
+    const beam = new THREE.Line(beamGeometry, new THREE.LineBasicMaterial({
+      color: new THREE.Color(0xffb17a).multiplyScalar(2), transparent: true, opacity: 0.9,
+      blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    }));
+    beam.layers.enable(31);
+    beam.visible = false;
+    beam.frustumCulled = false;
+    content.add(beam);
+    const particleCount = 48;
+    const particleGeometry = new THREE.BufferGeometry();
+    particleGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(particleCount * 6), 3).setUsage(THREE.DynamicDrawUsage));
+    particleGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(particleCount * 6), 3).setUsage(THREE.DynamicDrawUsage));
+    particleGeometry.setDrawRange(0, 0);
+    const particles = new THREE.LineSegments(particleGeometry, new THREE.LineBasicMaterial({
+      color: new THREE.Color(0xffa040).multiplyScalar(2.5), vertexColors: true, transparent: true, opacity: 0.95,
+      blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    }));
+    particles.layers.enable(31);
+    particles.frustumCulled = false;
+    content.add(particles);
+    const dustCount = 128;
+    const dustGeometry = new THREE.BufferGeometry();
+    dustGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(dustCount * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    dustGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(dustCount * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    dustGeometry.setDrawRange(0, 0);
+    const dust = new THREE.Points(dustGeometry, new THREE.PointsMaterial({
+      color: 0xffffff, vertexColors: true, size: extent * 0.004,
+      transparent: true, opacity: 0.6, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+    }));
+    dust.layers.enable(31);
+    dust.frustumCulled = false;
+    content.add(dust);
+    const impactLight = new THREE.PointLight(0xff7132, 0.3 * extent * extent, extent * 0.55, 2);
+    impactLight.visible = false;
+    content.add(impactLight);
+    const saved = {
+      position: this.camera.position.clone(), quaternion: this.camera.quaternion.clone(),
+      target: this.controls.target.clone(), near: this.camera.near, far: this.camera.far,
+      controlsEnabled: this.controls.enabled, overlayVisible: this.overlayGroup.visible,
+    };
+    this.controls.enabled = false;
+    this.overlayGroup.visible = false;
+    const radius = Math.max(Math.hypot(plateWidth / 2, plateHeight / 2, size.z / 2 + plateDepth), 1);
+    const halfVertical = THREE.MathUtils.degToRad(this.camera.fov / 2);
+    const halfAngle = Math.min(halfVertical, Math.atan(Math.tan(halfVertical) * this.camera.aspect));
+    // Lay the work on an upward-facing table and view it from above the near edge.
+    const direction = new THREE.Vector3(0.3, 0.9, 1.7).normalize();
+    const distance = Math.max(this.camera.position.distanceTo(center), radius * 1.1 / Math.sin(halfAngle));
+    const cutPosition = center.clone().addScaledVector(direction, distance);
+    const cutQuaternion = new THREE.Quaternion();
+    // Widen clipping planes without changing the saved view; camera motion starts
+    // on the first animation frame rather than jumping to the fitted position.
+    this.camera.near = Math.min(this.camera.near, Math.max(0.001, (distance - radius) * 0.5));
+    this.camera.far = Math.max(this.camera.far, distance + radius * 2, saved.position.distanceTo(center) + radius * 2);
+    this.camera.updateProjectionMatrix();
+    const started = performance.now();
+    this.cutAnimation = {
+      spec, pivot, content, plate, trailGeometry, core, glow, beam, particleGeometry, particles,
+      dust, dustGeometry, dustCount, impactLight, heatCells,
+      segments, gaps, gapIndex: 0, gapTransition: null, total, width, extent, z, saved, started, center, radius, direction, cutPosition, cutQuaternion, plateWidth, fraction: 0,
+      cameraOffset: new THREE.Vector3(), cameraPosition: new THREE.Vector3(),
+      cameraMatrix: new THREE.Matrix4(), orbitAxis: new THREE.Vector3(0, 1, 0),
+      beamOrigin: new THREE.Vector3(), beamAxis: new THREE.Vector3(), cameraForward: new THREE.Vector3(),
+      progressFrom: 0, progressTarget: 0, progressStarted: started,
+      progressDuration: 300, lastProgressAt: null, predictionRate: 0, predictionAt: started,
+      lastFrameAt: started,
+      particleSlots: Array.from({ length: particleCount }, () => ({ born: -Infinity, x: 0, y: 0, vx: 0, vy: 0, vz: 0 })),
+      dustSlots: Array.from({ length: dustCount }, (_, i) => {
+        // Unrelated phases and speeds avoid a synchronized rising column.
+        const random = (salt) => {
+          const n = Math.sin((i + 1) * salt) * 43758.5453;
+          return n - Math.floor(n);
+        };
+        return { active: false, baseX: 0, baseY: 0, currentX: 0, currentY: 0, height: 0, pathDistance: 0,
+          x: random(78.233) * Math.PI * 2, y: random(34.351) * Math.PI * 2,
+          z: random(45.164) * Math.PI * 2, speed: 0.0004 + random(93.989) * 0.0006 };
+      }),
+      dustInitialized: false, lastDustDistance: 0, nextParticle: 0, lastEmission: 0, finishing: false, resolve: null,
+    };
+    this.focusRenderer.setBloomEnabled(true);
+    this.focusRenderer.invalidate();
+  }
+
+  setCutAnimationProgress(fraction) {
+    const animation = this.cutAnimation;
+    if (!animation || animation.finishing || !Number.isFinite(fraction)) return;
+    const target = THREE.MathUtils.clamp(fraction, 0, 1);
+    if (target <= animation.progressTarget) return;
+    const now = performance.now();
+    this.updateCutAnimation(now);
+    const interval = Math.max(300, now - (animation.lastProgressAt ?? animation.started));
+    animation.predictionRate = (target - animation.progressTarget) / interval;
+    animation.predictionAt = Math.max(now, animation.started + CUT_ENTRANCE_MS);
+    animation.progressFrom = animation.fraction;
+    animation.progressTarget = target;
+    animation.progressDuration = THREE.MathUtils.clamp(interval, 300, 4000);
+    animation.lastProgressAt = now;
+    animation.progressStarted = Math.max(now, animation.started + CUT_ENTRANCE_MS);
+  }
+
+  finishCutAnimation() {
+    const animation = this.cutAnimation;
+    if (!animation) {
+      if (this.pendingCutSpec) {
+        this.retainCutTrail(this.createCutTrail(this.pendingCutSpec));
+        this.pendingCutSpec = null;
+      }
+      return Promise.resolve();
+    }
+    if (animation.finishPromise) return animation.finishPromise;
+    if (document.hidden || this.reducedMotion.matches) {
+      this.completeCutAnimation();
+      return Promise.resolve();
+    }
+    this.updateCutAnimation(performance.now());
+    animation.finishing = true;
+    animation.progressFrom = animation.fraction;
+    animation.progressTarget = 1;
+    animation.progressStarted = Math.max(performance.now(), animation.started + CUT_ENTRANCE_MS);
+    animation.finishPromise = new Promise((resolve) => { animation.resolve = resolve; });
+    return animation.finishPromise;
+  }
+
+  completeCutAnimation() {
+    const animation = this.cutAnimation;
+    if (!animation) return;
+    this.retainCutTrail(animation);
+    this.disposeCutAnimation(animation, true);
+  }
+
+  cancelCutAnimation() {
+    this.pendingCutSpec = null;
+    this.clearCutMarks();
+    const animation = this.cutAnimation;
+    if (!animation) return;
+    this.disposeCutAnimation(animation, false);
+  }
+
+  disposeCutAnimation(animation, retainTrail) {
+    this.cutAnimation = null;
+    animation.content.remove(this.meshGroup);
+    this.scene.add(this.meshGroup);
+    this.scene.remove(animation.pivot);
+    animation.plate.geometry.dispose();
+    animation.plate.material.dispose();
+    if (!retainTrail) {
+      animation.trailGeometry.dispose();
+      animation.core.material.dispose();
+    }
+    animation.glow.geometry.dispose();
+    animation.glow.material.dispose();
+    animation.beam.geometry.dispose();
+    animation.beam.material.dispose();
+    animation.particleGeometry.dispose();
+    animation.particles.material.dispose();
+    animation.dustGeometry.dispose();
+    animation.dust.material.dispose();
+    this.focusRenderer.setBloomEnabled(false);
+    this.overlayGroup.visible = animation.saved.overlayVisible;
+    this.camera.position.copy(animation.saved.position);
+    this.camera.quaternion.copy(animation.saved.quaternion);
+    this.camera.near = animation.saved.near;
+    this.camera.far = animation.saved.far;
+    this.camera.updateProjectionMatrix();
+    this.controls.target.copy(animation.saved.target);
+    this.controls.enabled = animation.saved.controlsEnabled;
+    this.focusRenderer.invalidate();
+    animation.resolve?.();
+  }
+
+  updateCutAnimation(now) {
+    const a = this.cutAnimation;
+    if (!a) return;
+    const smooth = (t) => t * t * (3 - 2 * t);
+    const pose = smooth(THREE.MathUtils.clamp((now - a.started) / CUT_ENTRANCE_MS, 0, 1));
+    const previousFraction = a.fraction;
+    const duration = a.finishing && a.progressFrom < 1 ? 500 : a.finishing ? 300 : a.progressDuration;
+    const progress = THREE.MathUtils.clamp((now - a.progressStarted) / duration, 0, 1);
+    let nextFraction = THREE.MathUtils.lerp(a.progressFrom, a.progressTarget, progress);
+    if (!a.finishing && a.progressTarget > 0 && a.progressTarget < 1 && now - a.predictionAt >= a.progressDuration) {
+      const elapsed = Math.max(0, now - a.predictionAt - a.progressDuration);
+      const predicted = a.progressTarget + 0.12 * (1 - Math.exp(-a.predictionRate * elapsed / 0.12));
+      nextFraction = Math.max(nextFraction, Math.min(0.95, predicted));
+    }
+    nextFraction = Math.max(a.fraction, nextFraction);
+    let transition = a.gapTransition;
+    if (transition && now - transition.started >= 220) {
+      a.gapIndex++;
+      a.gapTransition = transition = null;
+    }
+    const gap = a.gaps[a.gapIndex];
+    if (!transition && gap && nextFraction * a.total > gap.distance) {
+      a.gapTransition = transition = { gap, started: now };
+    }
+    a.fraction = transition ? transition.gap.distance / a.total : nextFraction;
+    if (a.finishing && progress === 1 && a.fraction === 1 && !transition && now >= a.started + CUT_ENTRANCE_MS && !a.returnStarted) a.returnStarted = now;
+    const returning = a.returnStarted ? smooth(THREE.MathUtils.clamp((now - a.returnStarted) / 450, 0, 1)) : 0;
+    const amount = pose * (1 - returning);
+    a.pivot.rotation.x = THREE.MathUtils.degToRad(-65) * amount;
+    a.plate.position.x = a.center.x - a.plateWidth * 1.2 * (1 - amount);
+    a.plate.material.opacity = amount;
+    // A slow, small orbit keeps the cutting view alive without affecting the
+    // user's saved camera or moving the subject out of its fitted sphere.
+    const sway = Math.sin(Math.max(0, now - a.started - CUT_ENTRANCE_MS) * 0.0007) * 0.045;
+    a.cameraOffset.copy(a.cutPosition).sub(a.center).applyAxisAngle(a.orbitAxis, sway);
+    a.cameraPosition.copy(a.center).add(a.cameraOffset);
+    a.cutQuaternion.setFromRotationMatrix(a.cameraMatrix.lookAt(a.cameraPosition, a.center, this.camera.up));
+    this.camera.position.lerpVectors(a.saved.position, a.cameraPosition, amount);
+    this.camera.quaternion.slerpQuaternions(a.saved.quaternion, a.cutQuaternion, amount);
+    this.controls.target.lerpVectors(a.saved.target, a.center, amount);
+    let endpoint = this.updateCutTrail(a, a.fraction);
+    const glowPositions = a.glow.geometry.attributes.position;
+    const glowColors = a.glow.geometry.attributes.color;
+    const distance = a.total * a.fraction;
+    let glowCount = 0;
+    let beamPower = 1;
+    if (transition) {
+      const elapsed = Math.max(0, now - transition.started);
+      if (elapsed < 70) beamPower = 1 - elapsed / 70;
+      else {
+        endpoint = { x: transition.gap.next[0], y: transition.gap.next[1] };
+        beamPower = elapsed < 140 ? 0 : Math.min(1, (elapsed - 140) / 80);
+      }
+    }
+    for (const cell of a.heatCells) {
+      if (distance <= cell.start) break;
+      const segment = cell.segment;
+      if (cell.born === null) {
+        const span = (a.fraction - previousFraction) * a.total;
+        const crossing = span > 0 ? THREE.MathUtils.clamp((cell.start - previousFraction * a.total) / span, 0, 1) : 1;
+        cell.born = THREE.MathUtils.lerp(a.lastFrameAt, now, crossing);
+      }
+      const heat = Math.max(0, 1 - (now - cell.born) / 2200);
+      const t0 = (cell.start - segment.start) / segment.length;
+      const t1 = (Math.min(distance, cell.end) - segment.start) / segment.length;
+      const ax = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t0);
+      const ay = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t0);
+      const x = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t1);
+      const y = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t1);
+      const glowHalfWidth = Math.max(a.width * 0.7, a.extent * 0.003);
+      const dx = -(segment.b[1] - segment.a[1]) / segment.length * glowHalfWidth;
+      const dy = (segment.b[0] - segment.a[0]) / segment.length * glowHalfWidth;
+      // Feather the edges of the hot strip into the additive background.
+      const first = glowCount;
+      glowPositions.setXYZ(glowCount++, ax + dx, ay + dy, a.z);
+      glowPositions.setXYZ(glowCount++, ax, ay, a.z);
+      glowPositions.setXYZ(glowCount++, x + dx, y + dy, a.z);
+      glowPositions.setXYZ(glowCount++, x + dx, y + dy, a.z);
+      glowPositions.setXYZ(glowCount++, ax, ay, a.z);
+      glowPositions.setXYZ(glowCount++, x, y, a.z);
+      glowPositions.setXYZ(glowCount++, ax, ay, a.z);
+      glowPositions.setXYZ(glowCount++, ax - dx, ay - dy, a.z);
+      glowPositions.setXYZ(glowCount++, x, y, a.z);
+      glowPositions.setXYZ(glowCount++, x, y, a.z);
+      glowPositions.setXYZ(glowCount++, ax - dx, ay - dy, a.z);
+      glowPositions.setXYZ(glowCount++, x - dx, y - dy, a.z);
+      for (let i = 0; i < 12; i++) {
+        const intensity = i === 1 || i === 4 || i === 5 || i === 6 || i === 8 || i === 9 ? 1 : 0;
+        glowColors.setXYZ(first + i, heat * 2 * intensity, heat * heat * 0.8 * intensity, heat * heat * heat * 0.3 * intensity);
+      }
+    }
+    glowPositions.needsUpdate = true;
+    glowColors.needsUpdate = true;
+    a.glow.geometry.setDrawRange(0, glowCount);
+    a.beam.material.opacity = 0.9 * beamPower;
+    a.beam.visible = !!endpoint && !a.returnStarted && beamPower > 0;
+    a.impactLight.visible = a.beam.visible;
+    a.impactLight.intensity = 0.3 * a.extent * a.extent * beamPower;
+    if (endpoint) a.impactLight.position.set(endpoint.x, endpoint.y, a.z + a.extent * 0.02);
+    let beamLength = 0;
+    if (endpoint) {
+      const beam = a.beam.geometry.attributes.position;
+      beam.setXYZ(0, endpoint.x, endpoint.y, a.z);
+      // Extend through the camera plane, even as the camera or endpoint moves.
+      a.content.updateWorldMatrix(true, false);
+      a.beamOrigin.set(endpoint.x, endpoint.y, a.z).applyMatrix4(a.content.matrixWorld);
+      a.beamAxis.set(0, 0, 1).transformDirection(a.content.matrixWorld);
+      a.cameraForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+      const depth = a.beamOrigin.sub(this.camera.position).dot(a.cameraForward);
+      const towardCamera = -a.beamAxis.dot(a.cameraForward);
+      beamLength = Math.max(a.extent * 0.8, (depth + a.extent * 0.1) / Math.max(0.05, towardCamera));
+      beam.setXYZ(1, endpoint.x, endpoint.y, a.z + beamLength);
+      beam.needsUpdate = true;
+    }
+    const dustPositions = a.dustGeometry.attributes.position;
+    const dustColors = a.dustGeometry.attributes.color;
+    if (a.beam.visible) {
+      const radius = a.extent * 0.2;
+      // Seed the illuminated volume once; then recycle motes along the
+      // distance the beam traveled, at the same fixed lead ahead of its path.
+      const lead = a.extent * 0.12;
+      const first = !a.dustInitialized;
+      const spawnStart = first ? Math.max(0, distance - radius)
+        : Math.max(distance - radius, a.lastDustDistance + lead);
+      const spawnEnd = Math.min(a.total, distance + lead);
+      let available = 0;
+      for (const mote of a.dustSlots) {
+        const time = now * mote.speed;
+        mote.currentX = mote.baseX + Math.sin(time + mote.x) * a.extent * 0.006;
+        mote.currentY = mote.baseY + Math.sin(time * 0.73 + mote.y) * a.extent * 0.006;
+        if (mote.active && distance >= mote.pathDistance &&
+            (distance > mote.pathDistance + radius || Math.hypot(mote.currentX - endpoint.x, mote.currentY - endpoint.y) >= radius)) mote.active = false;
+        if (!mote.active) available++;
+      }
+      let spawned = 0, segmentIndex = 0;
+      for (let i = 0; i < a.dustCount; i++) {
+        const mote = a.dustSlots[i], time = now * mote.speed;
+        let x = mote.currentX, y = mote.currentY;
+        if (!mote.active && (first || spawnEnd > spawnStart)) {
+          let pathDistance;
+          if (first) {
+            const angle = Math.random() * Math.PI * 2;
+            const offset = Math.sqrt(Math.random()) * radius * 0.65;
+            x = endpoint.x + Math.cos(angle) * offset;
+            y = endpoint.y + Math.sin(angle) * offset;
+            pathDistance = distance;
+          } else {
+            pathDistance = THREE.MathUtils.lerp(spawnStart, spawnEnd, (spawned++ + 0.5) / available);
+            while (segmentIndex + 1 < a.segments.length &&
+                pathDistance >= a.segments[segmentIndex].start + a.segments[segmentIndex].length) segmentIndex++;
+            const segment = a.segments[segmentIndex];
+            const t = (pathDistance - segment.start) / segment.length;
+            const offset = (Math.random() - 0.5) * radius * 0.4;
+            const nx = -(segment.b[1] - segment.a[1]) / segment.length;
+            const ny = (segment.b[0] - segment.a[0]) / segment.length;
+            x = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t) + nx * offset;
+            y = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t) + ny * offset;
+          }
+          mote.baseX = x - Math.sin(time + mote.x) * a.extent * 0.006;
+          mote.baseY = y - Math.sin(time * 0.73 + mote.y) * a.extent * 0.006;
+          mote.height = (0.08 + Math.random() * 0.78) * beamLength;
+          mote.pathDistance = pathDistance;
+          mote.active = true;
+        }
+        if (!mote.active) {
+          dustColors.setXYZ(i, 0, 0, 0);
+          continue;
+        }
+        const light = Math.max(0, 1 - Math.hypot(x - endpoint.x, y - endpoint.y) / radius);
+        const intensity = light * light * 0.85 * beamPower;
+        dustPositions.setXYZ(i, x, y, a.z + mote.height + Math.sin(time * 0.57 + mote.z) * a.extent * 0.025);
+        dustColors.setXYZ(i, intensity, intensity * 0.54, intensity * 0.26);
+      }
+      a.dustInitialized = true;
+      a.lastDustDistance = distance;
+      dustPositions.needsUpdate = true;
+      dustColors.needsUpdate = true;
+    }
+    a.dustGeometry.setDrawRange(0, a.beam.visible ? a.dustCount : 0);
+    if (endpoint) {
+      if (a.beam.visible && beamPower >= 0.5 && (!transition || now - transition.started >= 140) &&
+          a.fraction < 1 && now - a.lastEmission >= 35) {
+        const particle = a.particleSlots[a.nextParticle++ % a.particleSlots.length];
+        const angle = a.nextParticle * 2.4;
+        Object.assign(particle, { born: now, x: endpoint.x, y: endpoint.y,
+          vx: Math.cos(angle) * a.extent * 0.00032, vy: Math.sin(angle) * a.extent * 0.00032,
+          vz: a.extent * (0.00072 + (a.nextParticle % 3) * 0.000075) });
+        a.lastEmission = now;
+      }
+    }
+    const particles = a.particleGeometry.attributes.position;
+    const particleColors = a.particleGeometry.attributes.color;
+    let active = 0;
+    for (const particle of a.particleSlots) {
+      const age = now - particle.born;
+      if (age < 0 || age > 600 || a.returnStarted) continue;
+      const gravity = a.extent * 0.0000045;
+      const tail = Math.max(0, age - 35);
+      const tailHeight = sparkHeight(tail, particle.vz, gravity);
+      const headHeight = sparkHeight(age, particle.vz, gravity);
+      const fade = Math.max(0, 1 - age / 600);
+      particleColors.setXYZ(active, fade * 0.4, fade * 0.4, fade * 0.4);
+      particles.setXYZ(active++, particle.x + particle.vx * tail, particle.y + particle.vy * tail, a.z + Math.max(0, tailHeight));
+      particleColors.setXYZ(active, fade, fade, fade);
+      particles.setXYZ(active++, particle.x + particle.vx * age, particle.y + particle.vy * age, a.z + Math.max(0, headHeight));
+    }
+    particles.needsUpdate = true;
+    particleColors.needsUpdate = true;
+    a.particleGeometry.setDrawRange(0, active);
+    a.lastFrameAt = now;
+    this.focusRenderer.invalidate();
+    if (returning === 1) this.completeCutAnimation();
+  }
 
   setPreparedCut(spec, { editable = true } = {}) {
     this.focusRenderer.invalidate();
@@ -535,6 +1107,7 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   handlePointerDown(event) {
+    if (this.cutAnimation) return;
     if (this.selectedPieceIndex !== null) {
       if (this.visualPieceIndex !== this.selectedPieceIndex) return;
       if (event.button !== 0 || !event.isPrimary || this.piecePointer) return;
@@ -580,6 +1153,7 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   handlePointerMove(event) {
+    if (this.cutAnimation) return;
     if (this.selectedPieceIndex !== null && this.piecePointer?.pointerId === event.pointerId) {
       const pointer = this.piecePointer;
       if (!pointer.moved && Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > 4) pointer.moved = true;
@@ -625,6 +1199,7 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   handlePointerUp(event) {
+    if (this.cutAnimation) return;
     if (this.overlayDrag?.pointerId === event.pointerId) {
       this.piecePointer = null;
       this.cancelOverlayInteraction();
@@ -696,6 +1271,7 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   handleWheel(event) {
+    if (this.cutAnimation) return;
     if (this.selectedPieceIndex === null || this.visualPieceIndex !== this.selectedPieceIndex) return;
     event.preventDefault();
     const piece = this.pieceMeshes[this.selectedPieceIndex];
@@ -740,6 +1316,7 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   clearAll() {
+    this.cancelCutAnimation();
     this.cancelOverlayInteraction();
     this.overlayHandles = [];
     this.overlayModelId = null;
@@ -785,6 +1362,15 @@ export class ZKnifeViewport extends HTMLElement {
     const height = Math.max(1, rect.height);
     this.renderer.setSize(width, height, false);
     this.camera.aspect = width / height;
+    if (this.cutAnimation) {
+      const a = this.cutAnimation;
+      const halfVertical = THREE.MathUtils.degToRad(this.camera.fov / 2);
+      const halfAngle = Math.min(halfVertical, Math.atan(Math.tan(halfVertical) * this.camera.aspect));
+      const distance = Math.max(a.saved.position.distanceTo(a.center), a.radius * 1.1 / Math.sin(halfAngle));
+      a.cutPosition.copy(a.center).addScaledVector(a.direction, distance);
+      this.camera.far = Math.max(a.saved.far, distance + a.radius * 2, a.saved.position.distanceTo(a.center) + a.radius * 2);
+      this.camera.near = Math.min(a.saved.near, Math.max(0.001, (distance - a.radius) * 0.5));
+    }
     this.camera.updateProjectionMatrix();
     this.focusRenderer.resize();
     if (this.selectedPieceIndex !== null) this.applySpacingTransforms();
@@ -792,7 +1378,8 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   animate(now = performance.now()) {
-    if (this.visualPieceIndex === null) this.controls.update();
+    if (this.visualPieceIndex === null && !this.cutAnimation) this.controls.update();
+    this.updateCutAnimation(now);
     const transition = this.inspectionTransition;
     this.updateInspectionTransition(now);
     this.focusRenderer.render(this.scene, this.camera, this.pieceMeshes, this.visualPieceIndex, this.focusAmount);
