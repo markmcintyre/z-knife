@@ -3,6 +3,7 @@ import { writeBinaryStl } from '../src/geometry/mesh-io.js';
 import { prepareCut } from '../src/geometry/prepare-cut.js';
 import { runDirectCut } from '../src/geometry/practical-cut.js';
 import { removeOperation } from '../src/geometry/workspace.js';
+import { fitPatternToBed, generatePatternSvg } from '../src/svg/patterns.js';
 
 const budget = 256 * 1024 * 1024;
 const cubeBounds = { min: [-50, -50, -50], max: [50, 50, 50] };
@@ -70,9 +71,10 @@ async function prepare(bounds, path, clearance) {
     svgText: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x} ${y} ${width} ${height}">${(Array.isArray(path) ? path : [path]).map((d, i) => `<path id="knife${i}" d="${d}"/>`).join('')}</svg>` });
 }
 
-async function transaction({ bytes, bounds, path, clearance = 0, diagnostics = false, classifier = 'cpu', gpuBufferSets = 1, modelTransform, verifyNormals = false, cancel = false, preAborted = false, expectedError }) {
+async function transaction({ bytes, bounds, path, svgText, clearance = 0, diagnostics = false, classifier = 'cpu', gpuBufferSets = 1, modelTransform, verifyNormals = false, cancel = false, preAborted = false, expectedError, checkResult }) {
   const sessionId = crypto.randomUUID(), operationId = crypto.randomUUID(), controller = new AbortController();
-  const spec = await prepare(bounds, path, clearance);
+  const spec = svgText === undefined ? await prepare(bounds, path, clearance) :
+    await prepareCut({ revision: 1, modelId: 'regression', bounds, clearance, svgText });
   if (preAborted) controller.abort();
   let progress = false;
   try {
@@ -92,6 +94,7 @@ async function transaction({ bytes, bounds, path, clearance = 0, diagnostics = f
     check(result.cut?.validation?.localSeams === 'passed', 'Mandatory local seam validation not reported');
     check(result.cut.validation.mode === (diagnostics ? 'passed' : 'not-run'), 'Incorrect diagnostic mode');
     boundsEqual(result.bounds, bounds, 'Reported source bounds');
+    if (checkResult) checkResult(result, spec);
     if (modelTransform) for (const end of ['min', 'max']) for (let axis = 0; axis < 3; axis++)
       check(result.bounds[end][axis] === bounds[end][axis], 'Transformed source bounds must match output coordinates');
     const pieces = await Promise.all(result.pieces.map(async piece => {
@@ -112,11 +115,43 @@ function recordsEqual(actual, expected, label) {
   for (const [record, count] of expected) check(actual.get(record) === count, `${label}: source record not preserved`);
 }
 
+function capturedFacetFixture(bounds) {
+  const a = [410.3888854980469, 8.466670989990234, 0.7999999523162842];
+  const b = [410.70001220703125, 8.466670989990234, 0.9599999785423279];
+  const c = [410.70001220703125, 8.777777671813965, 0.9599999785423279];
+  const prism = {
+    positions: new Float64Array([...a, ...b, ...c, a[0], a[1], bounds.min[2], b[0], b[1], bounds.min[2], c[0], c[1], bounds.min[2]]),
+    triangles: new Uint32Array([0, 1, 2, 3, 5, 4, 1, 0, 3, 1, 3, 4, 2, 1, 4, 2, 4, 5, 0, 2, 5, 0, 5, 3]),
+  };
+  const [x, y, z] = bounds.min, ymax = bounds.max[1], zmax = bounds.max[2];
+  return writeBinaryStl(combineMeshes(prism,
+    makeBoxMesh([x, y, z], [x + 1, y + 1, zmax]),
+    makeBoxMesh([x, ymax - 1, z], [x + 1, ymax, zmax])));
+}
+
 self.onmessage = async () => {
   const completed = [];
   const run = async (label, action) => { await action(); completed.push(label); };
   try {
     const cube = boxStl(), hollow = writeBinaryStl(makeHollowCubeMesh());
+    for (const diagnostics of [false, true]) await run(`captured float32 boundary collapse diagnostics=${diagnostics}`, async () => {
+      const bounds = { min: [-89.30000305175781, -125, 0], max: [410.70001220703125, 575, 1.9199999570846558] };
+      const fit = fitPatternToBed({ pattern: 'hexagon', bedWidth: 250, bedDepth: 250, rotation: 0 });
+      const svgText = generatePatternSvg({ bounds, pattern: 'hexagon', ...fit, rotation: 0 });
+      const pieces = await transaction({
+        bytes: capturedFacetFixture(bounds), bounds, svgText, clearance: 0.1, diagnostics,
+        modelTransform: { scaleX: 1, scaleY: 1, centerX: 0, centerY: 0 },
+        checkResult: (result, spec) => {
+          check(result.status === 'cut' && result.pieces.length > 0, 'Captured facet must produce a nonempty cut');
+          check(spec.approximation.distance > 0 && spec.approximation.distance <= 0.0125, 'Captured facet requires a bounded adjustment');
+          check(JSON.stringify(result.svg.approximation) === JSON.stringify(spec.approximation), 'Result must report the prepared adjustment');
+          check(result.warnings.some(warning => /^Cut pattern shifted by .+ mm to avoid coincident STL boundaries\.$/.test(warning)), 'Adjustment warning missing');
+          for (const end of ['min', 'max']) for (let axis = 0; axis < 3; axis++)
+            check(result.input.bounds[end][axis] === bounds[end][axis], 'Transformed input bounds changed');
+        },
+      });
+      check(pieces.length > 0 && pieces.every(piece => piece.volume > 0), 'Captured fixture output volumes must be positive');
+    });
     for (const diagnostics of [false, true]) await run(`cube straight diagnostics=${diagnostics}`, async () => {
       const pieces = await transaction({ bytes: cube, bounds: cubeBounds, path: 'M0 -60 L0 60', diagnostics });
       check(pieces.length === 2, 'Straight cut must produce two planar regions');
@@ -224,10 +259,12 @@ self.onmessage = async () => {
       for(const piece of pieces)volume(piece,500000,'Overlapping path volume');
     });
     await run('source boundary coplanarity', async () => {
-      const pieces = await transaction({bytes:cube,bounds:cubeBounds,path:'M-50 -60 L-50 60'});
-      check(pieces.length===1,'Coplanar boundary path must not split the cube');
-      volume(pieces[0],1000000,'Coplanar boundary volume');
-      recordsEqual(pieces[0].records,inspect(cube).records,'Coplanar boundary');
+      const pieces = await transaction({bytes:cube,bounds:cubeBounds,path:'M-50 -60 L-50 60', checkResult: (result, spec) => {
+        check(spec.approximation.distance > 0 && spec.approximation.distance <= 0.0125, 'Coplanar boundary must receive a bounded adjustment');
+        check(result.warnings.length > 0, 'Coplanar boundary adjustment must be reported');
+      }});
+      check(pieces.length===2,'Adjusted boundary path must split the cube');
+      close(pieces.reduce((sum, piece) => sum + piece.volume, 0), 1000000, .2, 'Adjusted boundary volume');
     });
     await run('interior coplanar source face', async () => {
       const bytes = writeBinaryStl(combineMeshes(makeBoxMesh([-5,-5,-5], [0,5,5]), makeBoxMesh([2,-5,-5], [5,5,5])));

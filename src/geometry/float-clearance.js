@@ -120,8 +120,11 @@ export function buildFloatClearance({ paths, bounds, clearance, constructionTole
       const clipped = clipPolygon(polygon, bounds);
       if (!clipped.length) return;
       primitives.push(clipped);
-      for (let i = 0; i < clipped.length; i++) {
-        segments.push({ from: clipped[i], to: clipped[(i + 1) % clipped.length], knife: false, pathIds: [id], buffer: true });
+      // The clipped polygon closes along the model envelope. Those artificial
+      // edges are bounds, not cutting sheets; the arrangement clips the real
+      // primitive edges and adds the envelope independently.
+      for (let i = 0; i < polygon.length; i++) {
+        segments.push({ from: polygon[i], to: polygon[(i + 1) % polygon.length], knife: false, pathIds: [id], buffer: true });
       }
     };
     for (const path of paths) {

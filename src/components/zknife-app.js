@@ -1166,7 +1166,7 @@ export class ZKnifeApp extends HTMLElement {
       if (spec.revision !== request.revision || spec.modelId !== request.modelId) throw new Error('Prepared knife identity does not match the applied inputs.');
       this.preparedCut = spec;
       this.viewport.setPreparedCut(spec);
-      this.setStatus(`Pattern ready · ${spec.paths.length} ${spec.paths.length === 1 ? 'path' : 'paths'}.`, 'ok');
+      this.setStatus(`Pattern ready · ${spec.paths.length} ${spec.paths.length === 1 ? 'path' : 'paths'}${spec.approximation.distance ? ` · adjusted ${formatNumber(spec.approximation.distance)} mm for STL precision` : ''}.`, 'ok');
     } catch (error) {
       if (!this.isCurrent(request)) return;
       this.preparedCut = null;
