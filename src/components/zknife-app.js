@@ -93,6 +93,10 @@ export class ZKnifeApp extends HTMLElement {
         .cut-progress-row { display: flex; align-items: baseline; gap: 12px; min-width: 0; white-space: nowrap; }
         .cut-progress-message { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
         .cut-progress-count { flex: 0 1 auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; text-align: right; font-variant-numeric: tabular-nums; }
+        .layout:has(.cut-progress:not([hidden])) aside .status {
+          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+          overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+        }
         .cut-progress .progress { display: block; margin-top: 8px; }
         .view-switch {
           grid-column: 2; grid-row: 1; z-index: 2; align-self: start; justify-self: start;
@@ -397,7 +401,7 @@ export class ZKnifeApp extends HTMLElement {
               </div>
             </section>
 
-            <section class="section" aria-labelledby="patternTitle">
+            <section id="patternSection" class="section" aria-labelledby="patternTitle" hidden>
               <div class="section-header"><h2 id="patternTitle">Pattern</h2></div>
               <div class="stack">
                 <div class="shape-field">
@@ -420,16 +424,16 @@ export class ZKnifeApp extends HTMLElement {
                   <label class="file-picker">Choose SVG<input id="svg" type="file" accept=".svg,image/svg+xml" aria-label="Choose SVG file" /></label>
                   <p id="svgFileName" class="hint">No SVG selected</p>
                 </div>
+                <label class="stack">Cut width (mm)<input id="clearance" type="number" step="0.05" min="0" value="0.1" /></label>
+                <p class="hint">Cut width removes material around the cut. Use 0 to keep all material.</p>
               </div>
             </section>
 
 
-            <section class="section advanced-section" aria-label="Advanced options">
+            <section id="advancedSection" class="section advanced-section" aria-label="Advanced options" hidden>
               <details>
                 <summary>Advanced settings</summary>
                 <div class="details-body">
-                  <label class="stack">Cut width (mm)<input id="clearance" type="number" step="0.05" min="0" value="0.1" /></label>
-                  <p class="hint">Cut width removes material around the cut. Use 0 to keep all material.</p>
                   <section class="advanced-group" aria-labelledby="positionTitle">
                     <h3 id="positionTitle">Position &amp; scale</h3>
                     <div class="grid-3">
@@ -444,7 +448,7 @@ export class ZKnifeApp extends HTMLElement {
             </section>
           </div>
           <footer class="action-bar">
-            <button id="cut" class="primary" disabled>Cut model</button>
+            <button id="cut" class="primary" disabled hidden>Cut model</button>
             <progress id="progress" class="progress" aria-label="Current work progress" hidden></progress>
             <div id="status" class="status" role="status" aria-live="polite">Load a model to get started.</div>
           </footer>
@@ -618,6 +622,8 @@ export class ZKnifeApp extends HTMLElement {
     });
     this.patternRotationInput.addEventListener('change', () => this.generatePattern());
     this.cutButton = this.shadowRoot.querySelector('#cut');
+    this.patternSection = this.shadowRoot.querySelector('#patternSection');
+    this.advancedSection = this.shadowRoot.querySelector('#advancedSection');
     this.viewSourceButton = this.shadowRoot.querySelector('#viewSource');
     this.viewRegionsButton = this.shadowRoot.querySelector('#viewRegions');
     this.exportAllButton = this.shadowRoot.querySelector('#exportAll');
@@ -1435,6 +1441,10 @@ export class ZKnifeApp extends HTMLElement {
     const canPreview = this.canPreviewPieces();
     const canExport = this.hasCurrentExports();
     const hasSelected = this.state.selectedPieceIndex !== null;
+    const hasModel = Boolean(this.state.sourceFile);
+    this.patternSection.hidden = !hasModel;
+    this.advancedSection.hidden = !hasModel;
+    this.cutButton.hidden = !hasModel;
     this.cutButton.disabled = !canCut;
     this.cutButton.textContent = this.state.isCutting ? 'Cutting…' : this.state.isPreparing ? 'Preparing…' : 'Cut model';
     this.viewSourceButton.disabled = !this.state.sourceFile || busy;
