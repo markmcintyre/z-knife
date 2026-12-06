@@ -120,7 +120,8 @@ export function triangulateLocalRings({ rings, ledger, constructionTolerance, st
     for(let f=0;f<faces.length;f++) {
       if(labels[root(f)]!==1) continue;
       const face=faces[f], poly=face.map(i=>points[i]);
-      let area=0; for(let i=0;i<poly.length;i++) area+=poly[i][0]*poly[(i+1)%poly.length][1]-poly[i][1]*poly[(i+1)%poly.length][0];
+      const origin=poly[0];
+      let area=0; for(let i=0;i<poly.length;i++) area+=(poly[i][0]-origin[0])*(poly[(i+1)%poly.length][1]-origin[1])-(poly[i][1]-origin[1])*(poly[(i+1)%poly.length][0]-origin[0]);
       if(!(area>0)) fail('Cap face orientation is inconsistent');
       if(points.length<=256) {
         const triangles=ShapeUtils.triangulateShape(poly.map(p=>new Vector2(p[0],p[1])),[]), used=new Set();

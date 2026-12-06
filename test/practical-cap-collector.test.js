@@ -67,9 +67,43 @@ test('rejects an unmatched finite junction and an open source seam', async () =>
   await assert.rejects(collector.finish(sink()), error => error.code === 'PARTITION_FAILED');
   collector.dispose();
   const other = collect();
+  const writer = sink();
   other.add([edge(0,0,[0.5,0,0],[1,0,0])]);
-  await assert.rejects(other.finish(sink()), error => error.code === 'PARTITION_FAILED');
+  await assert.rejects(other.finish(writer), error => {
+    assert.equal(error.code, 'PARTITION_FAILED');
+    assert.equal(error.message, 'Open source seam away from a finite sheet endpoint');
+    assert.equal(error.details.sheetId, 0);
+    assert.equal(error.details.region, 0);
+    assert.equal(error.details.imbalance, 1);
+    assert.deepEqual(error.details.point, [0.5,0,0]);
+    return true;
+  });
+  assert.equal(writer.triangles.length, 0);
   other.dispose();
+});
+
+test('caps short source boundary edges without welding their serialized vertices', async () => {
+  const diagonal = { ...spec, constructionTolerance: 4.5000906372070315e-7, graph: {
+    points: [[-0.07669622696614765, -0.1400245693734809], [111.25456897037036, 56.586088373082866]],
+    edges: [{ a: 0, b: 1, buffer: true }],
+  } };
+  const points = [
+    [0.0004914510063827038, -0.10069548338651657, 0],
+    [0.0004919003695249557, -0.10069525241851807, 0],
+    [0.0004922212101519108, -0.10069508850574493, 0],
+    [1, 0.4099999964237213, 0], [1, 0.4099999964237213, 1],
+    [0.0004914510063827038, -0.10069548338651657, 1],
+  ];
+  const collector = createPracticalCapCollector({ spec: diagonal, ledger: new ResourceLedger() }), writer = sink();
+  collector.add(points.map((p, i) => edge(0, 0, p, points[(i + 1) % points.length])));
+  await collector.finish(writer);
+  const directed = new Map();
+  for (let i = 0; i < writer.triangles[0].positions.length; i += 9) {
+    const p = [0, 3, 6].map(offset => Array.from(writer.triangles[0].positions.slice(i + offset, i + offset + 3)).join(','));
+    for (let j = 0; j < 3; j++) directed.set(`${p[j]}/${p[(j + 1) % 3]}`, true);
+  }
+  for (let i = 0; i < points.length; i++) assert.ok(directed.has(`${points[(i + 1) % points.length].join(',')}/${points[i].join(',')}`));
+  collector.dispose();
 });
 
 test('does not weld a near-junction source endpoint to a different float32 point', async () => {
@@ -250,5 +284,61 @@ test('rejects a zero-area output seam instead of publishing a cap', async () => 
   for (let i = 0; i < ring.length; i++) collector.add([edge(0, 0, ring[i], ring[(i+1)%ring.length])]);
   await assert.rejects(collector.finish(writer), error => error.code === 'PARTITION_FAILED');
   assert.equal(writer.triangles.length, 0);
+  collector.dispose();
+});
+
+test('bridges only a proven collapsed sheet contact on a retained source boundary', async () => {
+  const a = [0,0,0], v = [0.5,0,0], q = [Math.fround(0.50000006),0,0];
+  const b = [1,0,0], c = [1,0,1], d = [0,0,1];
+  const source = Symbol('discarded facet'), retained = Symbol('retained facet');
+  const contact = { ...edge(0, 0, v, q), sourceEdge: 'shared source edge', facet: source };
+  const boundary = { region: 0, from: v, to: q, sourceEdge: contact.sourceEdge, facet: retained };
+  const seams = [edge(0,0,a,v), edge(0,0,q,b), edge(0,0,b,c), edge(0,0,c,d), edge(0,0,d,a)];
+  const collector = collect(), writer = sink();
+  collector.add(seams, { contacts: [contact] });
+  collector.add([], { boundaries: [boundary] });
+  await collector.finish(writer);
+  assert.equal(writer.triangles.length, 1);
+  const output = writer.triangles[0].positions;
+  assert.ok(Array.from(output).some(value => value === q[0]));
+  collector.dispose();
+
+  const alreadyPresent = collect(), presentWriter = sink();
+  alreadyPresent.add([...seams, edge(0,0,v,q)], { contacts: [contact], boundaries: [boundary] });
+  assert.deepEqual(await alreadyPresent.finish(presentWriter), []);
+  assert.equal(presentWriter.triangles.length, 1);
+  alreadyPresent.dispose();
+
+  for (const wrong of [
+    { ...boundary, region: 1 },
+    { ...boundary, from: q, to: v },
+    { ...boundary, to: [Math.fround(q[0] + 2 ** -24), 0, 0] },
+    { ...boundary, sourceEdge: 'different source edge' },
+  ]) {
+    const other = collect();
+    other.add(seams, { contacts: [contact], boundaries: [wrong] });
+    await assert.rejects(other.finish(sink()), error =>
+      error.code === 'PARTITION_FAILED' && error.message === 'Open source seam away from a finite sheet endpoint');
+    other.dispose();
+  }
+  const sameFacet = collect();
+  sameFacet.add(seams, { contacts: [contact], boundaries: [{ ...boundary, facet: source }] });
+  await assert.rejects(sameFacet.finish(sink()), error => error.code === 'PARTITION_FAILED');
+  sameFacet.dispose();
+});
+
+test('proven source-boundary contact retains finite junction ownership checks', async () => {
+  const collector = collect(), writer = sink();
+  const a = [0,0,0], b = [1,0,0], c = [1,1,0], A = [0,0,1], B = [1,0,0.8], C = [1,1,1];
+  const p = [1,0,0.5];
+  collector.add([
+    edge(0,0,b,a), edge(0,0,a,A), edge(0,0,A,p),
+    edge(1,0,B,C), edge(1,0,C,c), edge(1,0,c,b),
+  ], {
+    contacts: [{ ...edge(0,0,p,B), sourceEdge: 'shared source edge', facet: Symbol('discarded') }],
+    boundaries: [{ region: 0, from: p, to: B, sourceEdge: 'shared source edge', facet: Symbol('retained') }],
+  });
+  await collector.finish(writer);
+  assert.equal(writer.triangles.length, 2);
   collector.dispose();
 });

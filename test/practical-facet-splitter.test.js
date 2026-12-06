@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPracticalFacetSplitter } from '../src/geometry/practical-facet-splitter.js';
+import { createPracticalCapCollector } from '../src/geometry/practical-cap-collector.js';
 import { ResourceLedger } from '../src/geometry/resources.js';
 
 function fixture({ points = [[0, -2], [0, 2]], clearance = 0, tolerance = 1e-5, locate = x => x < 0 ? 0 : x > 0 ? 1 : -1, bounds = { min: [-1e6, -1e6, -1], max: [1e6, 1e6, 1] } } = {}) {
@@ -9,6 +10,100 @@ function fixture({ points = [[0, -2], [0, 2]], clearance = 0, tolerance = 1e-5, 
   const index = { locate, gpuSnapshot: { clipSides: new Int32Array([0, 1]) } };
   return { ledger, splitter: createPracticalFacetSplitter({ spec, index, ledger }) };
 }
+
+test('preserves a sub-tolerance sheet crossing across adjacent skinny facets', () => {
+  const a = [-0.07669622696614765, -0.1400245693734809], b = [111.25456897037036, 56.586088373082866];
+  const spec = {
+    constructionTolerance: 4.5000906372070315e-7, tolerance: 0.05, clearance: 0.1,
+    bounds: { min: [-200, -300, -1], max: [200, 300, 1] },
+    graph: { points: [a, b], edges: [{ a: 0, b: 1, buffer: true }] },
+  };
+  const index = {
+    locate: (x, y) => (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) < 0 ? 0 : -2,
+    gpuSnapshot: { clipSides: [-2, 0] },
+  };
+  const facets = [
+    [0, -0.100006103515625, 0, 160.59999084472656, -225.10000610351562, 0, 160.40000915527344, -225.10000610351562, 0],
+    [0, -0.100006103515625, 0, 160.59999084472656, -224.90000915527344, 0, 160.59999084472656, -225.10000610351562, 0],
+  ];
+  for (const order of [[0, 1], [1, 0]]) {
+    const splitter = createPracticalFacetSplitter({ spec, index });
+    const results = order.map(i => splitter.split(Float64Array.from(facets[i]), [0]));
+    assert.deepEqual(results.map(result => result.seams.length), [1, 1]);
+    const [first, second] = results.map(result => result.seams[0]);
+    assert.deepEqual(order[0] === 0 ? first.to : first.from, order[0] === 0 ? second.from : second.to);
+    assert.notDeepEqual(first.from, first.to);
+    assert.notDeepEqual(second.from, second.to);
+    for (const result of results) for (const { positions: p } of result.fragments) {
+      assert.ok((p[3] - p[0]) * (p[7] - p[1]) - (p[4] - p[1]) * (p[6] - p[0]) < 0);
+    }
+    const shared = (order[0] === 0 ? first.to : first.from).join(',');
+    const far = '160.59999084472656,-225.10000610351562,0', directions = [];
+    for (const result of results) for (const { positions: p } of result.fragments) {
+      const vertices = [0, 3, 6].map(i => Array.from(p.slice(i, i + 3)).join(','));
+      for (let i = 0; i < 3; i++) {
+        const from = vertices[i], to = vertices[(i + 1) % 3];
+        if (from === shared && to === far) directions.push(1);
+        if (from === far && to === shared) directions.push(-1);
+      }
+    }
+    assert.deepEqual(directions.sort(), [-1, 1]);
+    splitter.dispose();
+  }
+});
+
+test('closes a one-ULP collapsed crossing at the shared source vertex', async () => {
+  const points = [
+    [86.8794680710976, -147.31261930496078], [62.283177022496155, -126.43084802251235],
+    [62.21845731195195, -126.50708029302211], [86.8147483605534, -147.3888515754705],
+  ];
+  const spec = {
+    constructionTolerance: 4.5000906372070315e-7, tolerance: 0.05, clearance: 0.1,
+    bounds: { min: [-200, -300, -1], max: [200, 300, 3] },
+    graph: { points, edges: [{ a: 0, b: 1, buffer: true }, { a: 2, b: 3, buffer: true }] },
+  };
+  const side = (a, b, x, y) => (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+  const index = {
+    locate: (x, y) => side(points[0], points[1], x, y) < 0 ? 572 : side(points[2], points[3], x, y) < 0 ? 508 : -2,
+    gpuSnapshot: { clipSides: [-2, 572, -2, 508] },
+  };
+  const facets = [
+    [79.79747009277344,-141.50013732910156,1.9689083099365234, 79.99746704101562,-141.50013732910156,1.9689083099365234, 79.79747009277344,-141.30014038085938,1.9689083099365234],
+    [79.99746704101562,-141.30014038085938,1.9689083099365234, 79.79747009277344,-141.30014038085938,1.9689083099365234, 79.99746704101562,-141.50013732910156,1.9689083099365234],
+    [79.59747314453125,-141.30014038085938,1.9689083099365234, 79.79747009277344,-141.30014038085938,1.9689083099365234, 79.59747314453125,-141.1001434326172,1.9689083099365234],
+  ];
+  const shared = facets[0].slice(6, 9);
+  for (const order of [[0, 1, 2], [2, 1, 0]]) {
+    const ledger = new ResourceLedger(), splitter = createPracticalFacetSplitter({ spec, index, ledger });
+    const results = order.map(i => splitter.split(Float64Array.from(facets[i]), [0, 1]));
+    const seams = results.flatMap(result => result.seams).filter(seam => seam.sheetId === 0 && seam.region === 572);
+    assert.equal(seams.length, 2);
+    const incoming = seams.find(seam => seam.to.every((v, i) => v === shared[i]));
+    const outgoing = seams.find(seam => seam.from.every((v, i) => v === shared[i]));
+    assert.ok(incoming && outgoing);
+    const sourceEdges = new Set();
+    for (const result of results) for (const fragment of result.fragments) if (fragment.region === 572) {
+      const vertices = [0, 3, 6].map(offset => Array.from(fragment.positions.slice(offset, offset + 3)).join(','));
+      for (let j = 0; j < 3; j++) sourceEdges.add(`${vertices[j]}/${vertices[(j + 1) % 3]}`);
+    }
+    for (const seam of seams) assert.ok(sourceEdges.has(`${seam.from.join(',')}/${seam.to.join(',')}`));
+    const collector = createPracticalCapCollector({ spec, ledger }), triangles = [];
+    const high = p => [p[0], p[1], p[2] + 1];
+    collector.add([incoming, outgoing,
+      { sheetId: 0, region: 572, from: outgoing.to, to: high(outgoing.to) },
+      { sheetId: 0, region: 572, from: high(outgoing.to), to: high(incoming.from) },
+      { sheetId: 0, region: 572, from: high(incoming.from), to: incoming.from }]);
+    await collector.finish({ async writeTriangles(region, positions) { triangles.push({ region, positions }); } });
+    const directed = new Set();
+    for (const { positions } of triangles) for (let i = 0; i < positions.length; i += 9) {
+      const vertices = [0, 3, 6].map(offset => Array.from(positions.slice(i + offset, i + offset + 3)).join(','));
+      for (let j = 0; j < 3; j++) directed.add(`${vertices[j]}/${vertices[(j + 1) % 3]}`);
+    }
+    for (const seam of seams) assert.ok(directed.has(`${seam.to.join(',')}/${seam.from.join(',')}`));
+    collector.dispose(); splitter.dispose();
+    assert.equal(ledger.live.size, 0);
+  }
+});
 
 test('splits a facet into retained regions with oriented shared seam', () => {
   const { splitter, ledger } = fixture();
@@ -37,6 +132,68 @@ test('uses the constrained sheet side for a fragment inside the region lookup to
   }
   splitter.dispose();
   assert.equal(ledger.live.size, 0);
+});
+
+test('classifies both sides of a rounded junction using the serialized constraints', () => {
+  const points = [
+    [-89.99695206986341, -19.560752678978],
+    [-0.08884115368505197, -0.14434755342027075],
+    [89.81926976249328, 19.272057572137424],
+  ];
+  const spec = {
+    constructionTolerance: 4.5000906372070315e-7, tolerance: 0.05, clearance: 0.1,
+    bounds: { min: [-160.8000030517578, -225.10000610351562, 0], max: [160.60121154785156, 224.9090576171875, 1.9813413619995117] },
+    graph: { points, edges: [{ a: 0, b: 1, buffer: true }, { a: 1, b: 2, buffer: true }] },
+  };
+  const facet = Float64Array.from([
+    0, -0.100006103515625, 0,
+    -160.8000030517578, -80.5, 0,
+    -160.8000030517578, -80.30000305175781, 0,
+  ]);
+  const dx = points[2][0] - points[0][0], dy = points[2][1] - points[0][1];
+  const area = positions => Math.abs((positions[3] - positions[0]) * (positions[7] - positions[1]) -
+    (positions[4] - positions[1]) * (positions[6] - positions[0])) / 2;
+  for (const candidates of [[0, 1], [1, 0]]) {
+    const results = [];
+    for (const retainedSide of [0, 1]) {
+      const sides = retainedSide === 0 ? [117, -2] : [-2, 117];
+      const index = {
+        locate: (x, y) => {
+          const distance = (dx * (y - points[0][1]) - dy * (x - points[0][0])) / Math.hypot(dx, dy);
+          return Math.abs(distance) <= spec.constructionTolerance ? -1 : sides[distance > 0 ? 0 : 1];
+        },
+        gpuSnapshot: { clipSides: new Int32Array([...sides, ...sides]) },
+      };
+      const splitter = createPracticalFacetSplitter({ spec, index });
+      const result = splitter.split(facet, candidates);
+      assert.ok(result.fragments.length > 0);
+      assert.deepEqual(new Set(result.seams.map(seam => seam.sheetId)), new Set([0, 1]));
+      assert.ok(result.fragments.every(fragment => fragment.region === 117));
+      results.push(result);
+      splitter.dispose();
+    }
+    const totalArea = results.flatMap(result => result.fragments).reduce((sum, fragment) => sum + area(fragment.positions), 0);
+    assert.ok(Math.abs(totalArea - area(facet)) < 1e-6);
+    const seamKey = seam => `${seam.sheetId}:${[seam.from.join(','), seam.to.join(',')].sort().join('/')}`;
+    assert.deepEqual(new Set(results[0].seams.map(seamKey)), new Set(results[1].seams.map(seamKey)));
+    const oppositeSeams = new Map(results[1].seams.map(seam => [seamKey(seam), seam]));
+    for (const seam of results[0].seams) {
+      const opposite = oppositeSeams.get(seamKey(seam));
+      assert.deepEqual(seam.from, opposite.to);
+      assert.deepEqual(seam.to, opposite.from);
+    }
+  }
+  const inconsistent = {
+    locate: (x, y) => {
+      const distance = (dx * (y - points[0][1]) - dy * (x - points[0][0])) / Math.hypot(dx, dy);
+      return Math.abs(distance) <= spec.constructionTolerance ? -1 : distance > 0 ? -2 : 117;
+    },
+    gpuSnapshot: { clipSides: new Int32Array([-2, 117, -2, 118]) },
+  };
+  const splitter = createPracticalFacetSplitter({ spec, index: inconsistent });
+  assert.throws(() => splitter.split(facet, [0, 1]), error =>
+    error.code === 'PARTITION_FAILED' && error.message === 'Conflicting affected facet region witnesses');
+  splitter.dispose();
 });
 
 test('does not use a sheet witness for a centroid outside the model bounds', () => {
@@ -342,6 +499,79 @@ test('routes coincident junction seams on a scaled outer wall to their respectiv
       const normalX = (p[4] - p[1]) * (p[8] - p[2]) - (p[5] - p[2]) * (p[7] - p[1]);
       assert.ok(normalX > 0);
     }
+    splitter.dispose();
+  }
+});
+
+test('records matching source-boundary evidence for a rounded-away cut sliver', async () => {
+  const points = [
+    [-61.810245651047985, -114.72665732130476], [26.29610940358656, -88.3119758827131],
+    [26.315285686638532, -88.20182929779865], [-61.79106936799604, -114.61651073639032],
+  ];
+  const spec = {
+    constructionTolerance: 4.5000906372070315e-7, tolerance: 0.05, clearance: 0.1,
+    bounds: { min: [-200, -200, 0], max: [200, 200, 3] },
+    graph: { points, edges: [{ a: 0, b: 1, buffer: true }, { a: 2, b: 3, buffer: true }] },
+  };
+  const side = (id, x, y) => {
+    const a = points[id * 2], b = points[id * 2 + 1];
+    return (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+  };
+  const index = {
+    locate: (x, y) => side(0, x, y) < 0 ? 103 : side(1, x, y) < 0 ? 107 : -2,
+    gpuSnapshot: { clipSides: [-2, 103, -2, 107] },
+  };
+  const z = 1.9689083099365234;
+  const v = [-55.40046691894531, -112.70057678222656, z];
+  const q = [-55.40045928955078, -112.70057678222656, z];
+  const left = [-55.6004638671875, v[1], z], down = [v[0], -112.90057373046875, z];
+  const right = [-55.200469970703125, v[1], z], up = [v[0], -112.50057983398438, z];
+  for (const order of [[0, 1, 2], [2, 1, 0]]) {
+    const splitter = createPracticalFacetSplitter({ spec, index });
+    const facets = [[v, left, down], [down, right, v], [v, right, up]];
+    const results = [];
+    for (const id of order) results[id] = splitter.split(facets[id].flat(), id === 2 ? [1] : [0, 1]);
+    const contact = results[1].contacts.find(item => item.sheetId === 1 && item.region === 107);
+    const boundary = results[2].boundaries.find(item => item.region === 107 &&
+      item.from.every((value, i) => value === v[i]) && item.to.every((value, i) => value === q[i]));
+    assert.ok(contact && boundary);
+    assert.deepEqual(contact.from, v);
+    assert.deepEqual(contact.to, q);
+    assert.notEqual(contact.facet, boundary.facet);
+    assert.ok(results[0].seams.some(seam => seam.sheetId === 1 && seam.region === 107 && seam.to.every((value, i) => value === v[i])));
+    assert.ok(results[2].seams.some(seam => seam.sheetId === 1 && seam.region === 107 && seam.from.every((value, i) => value === q[i])));
+    const collector = createPracticalCapCollector({ spec, ledger: new ResourceLedger() });
+    for (const result of results) collector.add(result.seams.filter(seam => seam.sheetId === 1 && seam.region === 107), {
+      contacts: result.contacts.filter(item => item.region === 107),
+      boundaries: result.boundaries.filter(item => item.region === 107),
+    });
+    const start = results[0].seams.find(seam => seam.sheetId === 1 && seam.region === 107).from;
+    const end = results[2].seams.find(seam => seam.sheetId === 1 && seam.region === 107).to;
+    const topStart = [start[0], start[1], z + 1], topEnd = [end[0], end[1], z + 1];
+    collector.add([
+      { sheetId: 1, region: 107, from: end, to: topEnd },
+      { sheetId: 1, region: 107, from: topEnd, to: topStart },
+      { sheetId: 1, region: 107, from: topStart, to: start },
+    ]);
+    const caps = [];
+    await collector.finish({ async writeTriangles(region, positions) { caps.push({ region, positions }); } });
+    assert.equal(caps.length, 1);
+    assert.equal(caps[0].region, 107);
+    assert.ok([...caps[0].positions].includes(q[0]));
+    const positions = caps[0].positions;
+    let reversedBoundary = 0;
+    for (let i = 0; i < positions.length; i += 9) {
+      const triangle = [0, 3, 6].map(offset => Array.from(positions.slice(i + offset, i + offset + 3)));
+      for (let j = 0; j < 3; j++) {
+        if (triangle[j].every((value, k) => value === q[k]) &&
+            triangle[(j + 1) % 3].every((value, k) => value === v[k])) reversedBoundary++;
+      }
+    }
+    assert.equal(reversedBoundary, 1);
+    const fast = splitter.splitSimple(facets[2].flat(), 1, 1, true, [-2, 107]);
+    assert.ok(fast.boundaries.some(item => item.region === 107 &&
+      item.from.every((value, i) => value === v[i]) && item.to.every((value, i) => value === q[i])));
+    collector.dispose();
     splitter.dispose();
   }
 });

@@ -33,6 +33,10 @@ export class ZKnifeViewport extends HTMLElement {
           font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         }
         canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+        .handles { position:absolute; inset:0; pointer-events:none; }
+        .handle { position:absolute; width:40px; height:40px; padding:3px; border:0; background:transparent; color:#ffd166; transform:translate(-50%,-50%); pointer-events:auto; touch-action:none; cursor:grab; }
+        .handle[data-kind="translate"] { color:#61afef; cursor:move; }
+        .handle svg { width:100%; height:100%; }
         .legend, .empty {
           position: absolute;
           pointer-events: none;
@@ -79,6 +83,7 @@ export class ZKnifeViewport extends HTMLElement {
         }
       </style>
       <canvas></canvas>
+      <div class="handles"></div>
       <div class="empty">
         <div class="empty-mark" aria-hidden="true">
           <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
@@ -101,6 +106,7 @@ export class ZKnifeViewport extends HTMLElement {
     `;
 
     this.canvas = this.shadowRoot.querySelector('canvas');
+    this.handleLayer = this.shadowRoot.querySelector('.handles');
     this.emptyState = this.shadowRoot.querySelector('.empty');
     this.normalLegend = this.shadowRoot.querySelector('.legend');
     this.inspectLegend = this.shadowRoot.querySelector('.inspect-legend');
@@ -146,13 +152,16 @@ export class ZKnifeViewport extends HTMLElement {
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.cutAnimation = null;
     this.cutMarks = null;
+    this.cutStartup = null;
+    this.pendingCutTrail = null;
+    this.cutGeneration = 0;
     this.pendingCutSpec = null;
     this.handleCutMotionChange = () => {
       if (this.reducedMotion.matches && this.cutAnimation) {
         const { spec, finishing } = this.cutAnimation;
         if (finishing) this.completeCutAnimation();
         else {
-          this.cancelCutAnimation();
+          this.disposeCutAnimation(this.cutAnimation, false);
           this.pendingCutSpec = spec;
         }
       }
@@ -173,6 +182,7 @@ export class ZKnifeViewport extends HTMLElement {
     this.resizeObserver.observe(this);
     this.resize();
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
+    this.handleLayer.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
     this.canvas.addEventListener('pointercancel', this.handlePointerUp);
@@ -188,6 +198,7 @@ export class ZKnifeViewport extends HTMLElement {
     cancelAnimationFrame(this.animationFrame);
     this.resizeObserver.disconnect();
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    this.handleLayer.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerUp);
@@ -454,53 +465,190 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   createCutTrail(spec) {
+    const meshes = [];
+    for (const mesh of this.meshGroup.children) {
+      const positions = mesh.geometry?.attributes.position;
+      if (!positions) continue;
+      mesh.updateMatrix();
+      meshes.push({ positions: positions.array, index: mesh.geometry.index?.array ?? null, matrix: mesh.matrix.toArray() });
+    }
+    const worker = new Worker(new URL('../workers/cut-trail-worker.js', import.meta.url), { type: 'module' });
+    const startup = { worker, resolve: null };
+    this.cutStartup = startup;
+    startup.promise = new Promise((resolve, reject) => {
+      startup.resolve = resolve;
+      worker.onmessage = ({ data }) => {
+        worker.terminate();
+        if (this.cutStartup !== startup) return resolve(false);
+        this.cutStartup = null;
+        try {
+          const trail = this.buildCutTrail(spec, data);
+          if (this.cutAnimation && !this.reducedMotion.matches) {
+            this.installCutTrail(this.cutAnimation, trail);
+          } else {
+            if (this.cutAnimation) this.disposeCutAnimation(this.cutAnimation, false);
+            this.pendingCutSpec = spec;
+            this.pendingCutTrail = trail;
+          }
+          resolve(true);
+        } catch (error) {
+          reject(error);
+        }
+      };
+      worker.onerror = (event) => {
+        worker.terminate();
+        if (this.cutStartup === startup) this.cutStartup = null;
+        reject(new Error(event.message || 'Cut trail worker failed'));
+      };
+      worker.onmessageerror = () => {
+        worker.terminate();
+        if (this.cutStartup === startup) this.cutStartup = null;
+        reject(new Error('Cut trail worker returned an unreadable result'));
+      };
+      try {
+        worker.postMessage({ spec, meshes });
+      } catch (error) {
+        worker.terminate();
+        if (this.cutStartup === startup) this.cutStartup = null;
+        reject(error);
+      }
+    });
+    return startup.promise;
+  }
+
+  createFallbackCutTrail(spec) {
     const size = new THREE.Vector3().fromArray(spec.bounds.max).sub(new THREE.Vector3().fromArray(spec.bounds.min));
     const extent = Math.max(size.x, size.y, size.z, 1);
     const width = Number.isFinite(spec.clearance) && spec.clearance > 0 ? spec.clearance : extent * 0.001;
-    const segments = [];
+    const z = this.overlayZ(spec.bounds);
+    const segments = [], core = [], coreDistance = [], glow = [], glowDistance = [], heatCells = [];
     let total = 0;
-    for (const edge of spec.graph.edges) {
+    // This is only a temporary visual: cap both graph traversal and generated geometry.
+    const edges = spec.graph.edges;
+    for (let i = 0; i < Math.min(edges.length, 1024) && segments.length < 128; i++) {
+      const edge = edges[i];
       if (!edge.knife) continue;
       const a = spec.graph.points[edge.a], b = spec.graph.points[edge.b];
       if (!a || !b) continue;
       const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
       if (!Number.isFinite(length) || length === 0) continue;
-      segments.push({ a, b, length, start: total });
+      const segment = { a, b, length, start: total };
+      segments.push(segment);
+      const append = (positions, distances, halfWidth, low = -1, high = 1, from = 0, to = 1) => {
+        const x = -(b[1] - a[1]) / length * halfWidth;
+        const y = (b[0] - a[0]) / length * halfWidth;
+        for (const [t, side] of [[from, low], [from, high], [to, high], [from, low], [to, high], [to, low]]) {
+          positions.push(THREE.MathUtils.lerp(a[0], b[0], t) + side * x, THREE.MathUtils.lerp(a[1], b[1], t) + side * y, z);
+          distances.push(total + t * length);
+        }
+      };
+      append(core, coreDistance, width / 2);
+      const glowWidth = Math.max(width * 0.7, extent * 0.003);
+      for (let j = 0; j < 12; j++) {
+        const from = j / 12, to = (j + 1) / 12;
+        heatCells.push({ segment, start: total + from * length, first: glow.length / 3, count: 12 });
+        append(glow, glowDistance, glowWidth, -1, 0, from, to);
+        append(glow, glowDistance, glowWidth, 0, 1, from, to);
+      }
       total += length;
     }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(segments.length * 18), 3).setUsage(THREE.DynamicDrawUsage));
-    geometry.setDrawRange(0, 0);
-    const core = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
-      color: 0x000000, depthWrite: false, side: THREE.DoubleSide,
+    return this.buildCutTrail(spec, {
+      segments, total, width, extent, heatCells,
+      core: new Float32Array(core), coreDistance: new Float32Array(coreDistance),
+      glow: new Float32Array(glow), glowDistance: new Float32Array(glowDistance),
+    });
+  }
+
+  cutTrailGaps(segments) {
+    const gaps = [];
+    for (let i = 1; i < segments.length; i++) {
+      const previous = segments[i - 1], next = segments[i];
+      if (previous.b[0] !== next.a[0] || previous.b[1] !== next.a[1]) {
+        gaps.push({ distance: next.start, next: next.a });
+      }
+    }
+    return gaps;
+  }
+
+  installCutTrail(animation, trail) {
+    const glow = new THREE.Mesh(trail.glowGeometry, new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending,
+      depthWrite: false, side: THREE.DoubleSide, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2,
     }));
+    trail.cutoff(glow.material);
+    glow.layers.enable(31);
+    glow.frustumCulled = false;
+    animation.core.removeFromParent();
+    animation.glow.removeFromParent();
+    animation.trailGeometry.dispose();
+    animation.core.material.dispose();
+    animation.glow.geometry.dispose();
+    animation.glow.material.dispose();
+    animation.content.add(glow, trail.core);
+    const gaps = this.cutTrailGaps(trail.segments);
+    const distance = trail.total * animation.fraction;
+    let gapIndex = 0, heatEnd = 0, oldIndex = 0, heatStart = 0;
+    while (gapIndex < gaps.length && gaps[gapIndex].distance <= distance) gapIndex++;
+    while (heatEnd < trail.heatCells.length && trail.heatCells[heatEnd].start < distance) {
+      const cell = trail.heatCells[heatEnd++];
+      const oldDistance = trail.total ? cell.start * animation.total / trail.total : 0;
+      while (oldIndex + 1 < animation.heatEnd && animation.heatCells[oldIndex + 1].start <= oldDistance) oldIndex++;
+      cell.born = animation.heatCells[oldIndex]?.born ?? animation.lastFrameAt;
+    }
+    while (heatStart < heatEnd && animation.lastFrameAt - trail.heatCells[heatStart].born >= 2200) heatStart++;
+    Object.assign(animation, trail, {
+      glow, gaps, gapIndex, gapTransition: null, heatStart, heatEnd,
+    });
+    this.updateCutTrail(animation, animation.fraction);
+    this.focusRenderer.invalidate();
+  }
+
+  buildCutTrail(spec, { segments, total, width, extent, heatCells, core: corePositions, coreDistance: coreDistances, glow: glowPositions, glowDistance: glowDistances }) {
+    const makeGeometry = (positions, distances) => {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geometry.setAttribute('cutDistance', new THREE.BufferAttribute(distances, 1));
+      geometry.setDrawRange(0, 0);
+      return geometry;
+    };
+    const progress = { value: 0 };
+    const cutoff = (material) => {
+      material.onBeforeCompile = (shader) => {
+        shader.uniforms.cutProgress = progress;
+        shader.vertexShader = 'attribute float cutDistance; varying float vCutDistance;\n' + shader.vertexShader;
+        shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvCutDistance = cutDistance;');
+        shader.fragmentShader = 'uniform float cutProgress; varying float vCutDistance;\n' + shader.fragmentShader;
+        shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', '#include <clipping_planes_fragment>\nif (vCutDistance > cutProgress) discard;');
+      };
+    };
+    const geometry = makeGeometry(corePositions, coreDistances);
+    const material = new THREE.MeshBasicMaterial({
+      color: 0x000000, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1,
+    });
+    cutoff(material);
+    const core = new THREE.Mesh(geometry, material);
     core.frustumCulled = false;
-    return { segments, total, width, z: this.overlayZ(spec.bounds), trailGeometry: geometry, core };
+    const glowGeometry = makeGeometry(glowPositions, glowDistances);
+    glowGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(glowPositions.length), 3).setUsage(THREE.DynamicDrawUsage));
+    return { segments, total, width, extent, z: this.overlayZ(spec.bounds), trailGeometry: geometry, core, glowGeometry, heatCells, progress, cutoff };
   }
 
   updateCutTrail(trail, fraction) {
-    const positions = trail.trailGeometry.attributes.position;
     const distance = trail.total * fraction;
-    let count = 0, endpoint = null;
-    for (const segment of trail.segments) {
-      if (distance <= segment.start) break;
-      const t = Math.min(1, (distance - segment.start) / segment.length);
-      const x = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t);
-      const y = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t);
-      const dx = -(segment.b[1] - segment.a[1]) / segment.length * trail.width / 2;
-      const dy = (segment.b[0] - segment.a[0]) / segment.length * trail.width / 2;
-      const ax = segment.a[0], ay = segment.a[1], z = trail.z;
-      positions.setXYZ(count++, ax + dx, ay + dy, z);
-      positions.setXYZ(count++, ax - dx, ay - dy, z);
-      positions.setXYZ(count++, x + dx, y + dy, z);
-      positions.setXYZ(count++, x + dx, y + dy, z);
-      positions.setXYZ(count++, ax - dx, ay - dy, z);
-      positions.setXYZ(count++, x - dx, y - dy, z);
-      endpoint = { x, y };
+    trail.progress.value = distance;
+    trail.trailGeometry.setDrawRange(0, distance > 0 ? trail.trailGeometry.attributes.position.count : 0);
+    const glowGeometry = trail.glow?.geometry ?? trail.glowGeometry;
+    if (glowGeometry) glowGeometry.setDrawRange(0, distance > 0 ? glowGeometry.attributes.position.count : 0);
+    let low = 0, high = trail.segments.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (trail.segments[mid].start < distance) low = mid + 1;
+      else high = mid;
     }
-    positions.needsUpdate = true;
-    trail.trailGeometry.setDrawRange(0, count);
-    return endpoint;
+    const segment = trail.segments[low - 1];
+    if (!segment) return null;
+    const t = Math.min(1, (distance - segment.start) / segment.length);
+    return { x: THREE.MathUtils.lerp(segment.a[0], segment.b[0], t), y: THREE.MathUtils.lerp(segment.a[1], segment.b[1], t) };
   }
 
   clearCutMarks() {
@@ -522,17 +670,18 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
 
-  startCutAnimation(spec) {
+  async startCutAnimation(spec) {
     this.cancelCutAnimation();
     this.dismissInspection();
     this.setPieceSelection(null, { immediate: true });
     this.cancelOverlayInteraction();
     this.cancelPiecePointer();
-    if (this.reducedMotion.matches) {
-      this.pendingCutSpec = spec;
-      return;
-    }
+    if (!this.reducedMotion.matches) this.activateCutAnimation(spec, this.createFallbackCutTrail(spec));
+    else this.pendingCutSpec = spec;
+    return this.createCutTrail(spec);
+  }
 
+  activateCutAnimation(spec, trail) {
     // Consume pending orbit damping without moving the view at the start.
     const initialPosition = this.camera.position.clone();
     const initialQuaternion = this.camera.quaternion.clone();
@@ -563,32 +712,16 @@ export class ZKnifeViewport extends HTMLElement {
       new THREE.BoxGeometry(plateWidth, plateHeight, plateDepth),
       new THREE.MeshStandardMaterial({ color: 0x48515b, metalness: 0.8, roughness: 0.38, transparent: true, opacity: 0 }),
     );
-    plate.position.set(center.x - plateWidth * 1.2, center.y, spec.bounds.min[2] - plateDepth * 0.6);
+    plate.position.set(center.x, center.y, spec.bounds.min[2] - plateDepth * 0.6);
     content.add(plate);
 
-    const { segments, total, width, z, trailGeometry, core } = this.createCutTrail(spec);
-    const gaps = [];
-    for (let i = 1; i < segments.length; i++) {
-      const previous = segments[i - 1], next = segments[i];
-      if (previous.b[0] !== next.a[0] || previous.b[1] !== next.a[1]) {
-        gaps.push({ distance: next.start, next: next.a });
-      }
-    }
-    const heatCells = [];
-    for (const segment of segments) {
-      for (let i = 0; i < 12; i++) {
-        heatCells.push({ segment, start: segment.start + segment.length * i / 12,
-          end: segment.start + segment.length * (i + 1) / 12, born: null });
-      }
-    }
-    const glowGeometry = new THREE.BufferGeometry();
-    glowGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(heatCells.length * 36), 3).setUsage(THREE.DynamicDrawUsage));
-    glowGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(heatCells.length * 36), 3).setUsage(THREE.DynamicDrawUsage));
-    glowGeometry.setDrawRange(0, 0);
+    const { segments, total, width, z, trailGeometry, core, glowGeometry, heatCells, progress, cutoff } = trail;
+    const gaps = this.cutTrailGaps(segments);
     const glow = new THREE.Mesh(glowGeometry, new THREE.MeshBasicMaterial({
       vertexColors: true, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending,
-      depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+      depthWrite: false, side: THREE.DoubleSide, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2,
     }));
+    cutoff(glow.material);
     glow.layers.enable(31);
     core.frustumCulled = false;
     glow.frustumCulled = false;
@@ -654,13 +787,14 @@ export class ZKnifeViewport extends HTMLElement {
     this.cutAnimation = {
       spec, pivot, content, plate, trailGeometry, core, glow, beam, particleGeometry, particles,
       dust, dustGeometry, dustCount, impactLight, heatCells,
-      segments, gaps, gapIndex: 0, gapTransition: null, total, width, extent, z, saved, started, center, radius, direction, cutPosition, cutQuaternion, plateWidth, fraction: 0,
+      segments, gaps, gapIndex: 0, gapTransition: null, total, width, extent, z, progress, heatStart: 0, heatEnd: 0, saved, started, center, radius, direction, cutPosition, cutQuaternion, plateWidth, fraction: 0,
       cameraOffset: new THREE.Vector3(), cameraPosition: new THREE.Vector3(),
       cameraMatrix: new THREE.Matrix4(), orbitAxis: new THREE.Vector3(0, 1, 0),
       beamOrigin: new THREE.Vector3(), beamAxis: new THREE.Vector3(), cameraForward: new THREE.Vector3(),
       progressFrom: 0, progressTarget: 0, progressStarted: started,
       progressDuration: 300, lastProgressAt: null, predictionRate: 0, predictionAt: started,
       lastFrameAt: started,
+      stationarySince: started, stationaryFraction: 0, flickerOn: true, flickerStarted: started, flickerDuration: 60,
       particleSlots: Array.from({ length: particleCount }, () => ({ born: -Infinity, x: 0, y: 0, vx: 0, vy: 0, vz: 0 })),
       dustSlots: Array.from({ length: dustCount }, (_, i) => {
         // Unrelated phases and speeds avoid a synchronized rising column.
@@ -668,11 +802,11 @@ export class ZKnifeViewport extends HTMLElement {
           const n = Math.sin((i + 1) * salt) * 43758.5453;
           return n - Math.floor(n);
         };
-        return { active: false, baseX: 0, baseY: 0, currentX: 0, currentY: 0, height: 0, pathDistance: 0,
+        return { active: false, baseX: 0, baseY: 0, currentX: 0, currentY: 0, height: 0,
           x: random(78.233) * Math.PI * 2, y: random(34.351) * Math.PI * 2,
           z: random(45.164) * Math.PI * 2, speed: 0.0004 + random(93.989) * 0.0006 };
       }),
-      dustInitialized: false, lastDustDistance: 0, nextParticle: 0, lastEmission: 0, finishing: false, resolve: null,
+      dustInitialized: false, lastDustX: 0, lastDustY: 0, nextParticle: 0, lastEmission: 0, finishing: false, resolve: null,
     };
     this.focusRenderer.setBloomEnabled(true);
     this.focusRenderer.invalidate();
@@ -695,14 +829,24 @@ export class ZKnifeViewport extends HTMLElement {
     animation.progressStarted = Math.max(now, animation.started + CUT_ENTRANCE_MS);
   }
 
-  finishCutAnimation() {
+  async finishCutAnimation() {
+    const generation = this.cutGeneration;
+    if (this.cutStartup) {
+      if (!await this.cutStartup.promise || generation !== this.cutGeneration) return;
+    }
     const animation = this.cutAnimation;
     if (!animation) {
-      if (this.pendingCutSpec) {
-        this.retainCutTrail(this.createCutTrail(this.pendingCutSpec));
+      if (this.pendingCutSpec && !this.pendingCutTrail) {
+        if (!await this.createCutTrail(this.pendingCutSpec) || generation !== this.cutGeneration) return;
+        return this.finishCutAnimation();
+      }
+      if (this.pendingCutTrail) {
+        this.retainCutTrail(this.pendingCutTrail);
+        this.pendingCutTrail.glowGeometry.dispose();
+        this.pendingCutTrail = null;
         this.pendingCutSpec = null;
       }
-      return Promise.resolve();
+      return;
     }
     if (animation.finishPromise) return animation.finishPromise;
     if (document.hidden || this.reducedMotion.matches) {
@@ -726,6 +870,19 @@ export class ZKnifeViewport extends HTMLElement {
   }
 
   cancelCutAnimation() {
+    this.cutGeneration++;
+    if (this.cutStartup) {
+      const startup = this.cutStartup;
+      this.cutStartup = null;
+      startup.worker.terminate();
+      startup.resolve(false);
+    }
+    if (this.pendingCutTrail) {
+      this.pendingCutTrail.trailGeometry.dispose();
+      this.pendingCutTrail.core.material.dispose();
+      this.pendingCutTrail.glowGeometry.dispose();
+      this.pendingCutTrail = null;
+    }
     this.pendingCutSpec = null;
     this.clearCutMarks();
     const animation = this.cutAnimation;
@@ -774,6 +931,11 @@ export class ZKnifeViewport extends HTMLElement {
     const duration = a.finishing && a.progressFrom < 1 ? 500 : a.finishing ? 300 : a.progressDuration;
     const progress = THREE.MathUtils.clamp((now - a.progressStarted) / duration, 0, 1);
     let nextFraction = THREE.MathUtils.lerp(a.progressFrom, a.progressTarget, progress);
+    if (!a.finishing && a.progressTarget === 0) {
+      // Decorative startup motion only; worker progress remains authoritative.
+      const elapsed = Math.max(0, now - a.started - CUT_ENTRANCE_MS);
+      nextFraction = Math.max(nextFraction, 0.06 * (1 - Math.exp(-elapsed / 10000)));
+    }
     if (!a.finishing && a.progressTarget > 0 && a.progressTarget < 1 && now - a.predictionAt >= a.progressDuration) {
       const elapsed = Math.max(0, now - a.predictionAt - a.progressDuration);
       const predicted = a.progressTarget + 0.12 * (1 - Math.exp(-a.predictionRate * elapsed / 0.12));
@@ -790,11 +952,14 @@ export class ZKnifeViewport extends HTMLElement {
       a.gapTransition = transition = { gap, started: now };
     }
     a.fraction = transition ? transition.gap.distance / a.total : nextFraction;
+    if (a.finishing || transition || a.fraction - a.stationaryFraction >= 0.0001) {
+      a.stationarySince = now;
+      a.stationaryFraction = a.fraction;
+    }
     if (a.finishing && progress === 1 && a.fraction === 1 && !transition && now >= a.started + CUT_ENTRANCE_MS && !a.returnStarted) a.returnStarted = now;
     const returning = a.returnStarted ? smooth(THREE.MathUtils.clamp((now - a.returnStarted) / 450, 0, 1)) : 0;
     const amount = pose * (1 - returning);
     a.pivot.rotation.x = THREE.MathUtils.degToRad(-65) * amount;
-    a.plate.position.x = a.center.x - a.plateWidth * 1.2 * (1 - amount);
     a.plate.material.opacity = amount;
     // A slow, small orbit keeps the cutting view alive without affecting the
     // user's saved camera or moving the subject out of its fitted sphere.
@@ -809,7 +974,6 @@ export class ZKnifeViewport extends HTMLElement {
     const glowPositions = a.glow.geometry.attributes.position;
     const glowColors = a.glow.geometry.attributes.color;
     const distance = a.total * a.fraction;
-    let glowCount = 0;
     let beamPower = 1;
     if (transition) {
       const elapsed = Math.max(0, now - transition.started);
@@ -819,46 +983,38 @@ export class ZKnifeViewport extends HTMLElement {
         beamPower = elapsed < 140 ? 0 : Math.min(1, (elapsed - 140) / 80);
       }
     }
-    for (const cell of a.heatCells) {
-      if (distance <= cell.start) break;
-      const segment = cell.segment;
-      if (cell.born === null) {
-        const span = (a.fraction - previousFraction) * a.total;
-        const crossing = span > 0 ? THREE.MathUtils.clamp((cell.start - previousFraction * a.total) / span, 0, 1) : 1;
-        cell.born = THREE.MathUtils.lerp(a.lastFrameAt, now, crossing);
+    else if (!a.finishing && endpoint && now - a.stationarySince >= 500) {
+      if (now - a.flickerStarted >= a.flickerDuration) {
+        a.flickerOn = !a.flickerOn;
+        a.flickerStarted = now;
+        a.flickerDuration = 45 + Math.random() * 95;
       }
+      beamPower = a.flickerOn ? 1 : 0;
+    } else {
+      a.flickerOn = true;
+      a.flickerStarted = now;
+    }
+    while (a.heatEnd < a.heatCells.length && distance > a.heatCells[a.heatEnd].start) {
+      const cell = a.heatCells[a.heatEnd++];
+      const span = (a.fraction - previousFraction) * a.total;
+      const crossing = span > 0 ? THREE.MathUtils.clamp((cell.start - previousFraction * a.total) / span, 0, 1) : 1;
+      cell.born = THREE.MathUtils.lerp(a.lastFrameAt, now, crossing);
+    }
+    for (let index = a.heatStart; index < a.heatEnd; index++) {
+      const cell = a.heatCells[index];
       const heat = Math.max(0, 1 - (now - cell.born) / 2200);
-      const t0 = (cell.start - segment.start) / segment.length;
-      const t1 = (Math.min(distance, cell.end) - segment.start) / segment.length;
-      const ax = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t0);
-      const ay = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t0);
-      const x = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t1);
-      const y = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t1);
-      const glowHalfWidth = Math.max(a.width * 0.7, a.extent * 0.003);
-      const dx = -(segment.b[1] - segment.a[1]) / segment.length * glowHalfWidth;
-      const dy = (segment.b[0] - segment.a[0]) / segment.length * glowHalfWidth;
-      // Feather the edges of the hot strip into the additive background.
-      const first = glowCount;
-      glowPositions.setXYZ(glowCount++, ax + dx, ay + dy, a.z);
-      glowPositions.setXYZ(glowCount++, ax, ay, a.z);
-      glowPositions.setXYZ(glowCount++, x + dx, y + dy, a.z);
-      glowPositions.setXYZ(glowCount++, x + dx, y + dy, a.z);
-      glowPositions.setXYZ(glowCount++, ax, ay, a.z);
-      glowPositions.setXYZ(glowCount++, x, y, a.z);
-      glowPositions.setXYZ(glowCount++, ax, ay, a.z);
-      glowPositions.setXYZ(glowCount++, ax - dx, ay - dy, a.z);
-      glowPositions.setXYZ(glowCount++, x, y, a.z);
-      glowPositions.setXYZ(glowCount++, x, y, a.z);
-      glowPositions.setXYZ(glowCount++, ax - dx, ay - dy, a.z);
-      glowPositions.setXYZ(glowCount++, x - dx, y - dy, a.z);
-      for (let i = 0; i < 12; i++) {
-        const intensity = i === 1 || i === 4 || i === 5 || i === 6 || i === 8 || i === 9 ? 1 : 0;
-        glowColors.setXYZ(first + i, heat * 2 * intensity, heat * heat * 0.8 * intensity, heat * heat * heat * 0.3 * intensity);
+      const segment = cell.segment;
+      const ux = (segment.b[0] - segment.a[0]) / segment.length;
+      const uy = (segment.b[1] - segment.a[1]) / segment.length;
+      const halfWidth = Math.max(a.width * 0.7, a.extent * 0.003);
+      for (let i = cell.first; i < cell.first + cell.count; i++) {
+        const across = -(glowPositions.getX(i) - segment.a[0]) * uy + (glowPositions.getY(i) - segment.a[1]) * ux;
+        const intensity = Math.max(0, 1 - Math.abs(across) / halfWidth);
+        glowColors.setXYZ(i, heat * 2 * intensity, heat * heat * 0.8 * intensity, heat * heat * heat * 0.3 * intensity);
       }
     }
-    glowPositions.needsUpdate = true;
+    while (a.heatStart < a.heatEnd && now - a.heatCells[a.heatStart].born >= 2200) a.heatStart++;
     glowColors.needsUpdate = true;
-    a.glow.geometry.setDrawRange(0, glowCount);
     a.beam.material.opacity = 0.9 * beamPower;
     a.beam.visible = !!endpoint && !a.returnStarted && beamPower > 0;
     a.impactLight.visible = a.beam.visible;
@@ -881,52 +1037,29 @@ export class ZKnifeViewport extends HTMLElement {
     }
     const dustPositions = a.dustGeometry.attributes.position;
     const dustColors = a.dustGeometry.attributes.color;
-    if (a.beam.visible) {
-      const radius = a.extent * 0.2;
-      // Seed the illuminated volume once; then recycle motes along the
-      // distance the beam traveled, at the same fixed lead ahead of its path.
-      const lead = a.extent * 0.12;
+    if (endpoint) {
+      const radius = a.extent * 0.12;
       const first = !a.dustInitialized;
-      const spawnStart = first ? Math.max(0, distance - radius)
-        : Math.max(distance - radius, a.lastDustDistance + lead);
-      const spawnEnd = Math.min(a.total, distance + lead);
-      let available = 0;
+      const moveX = endpoint.x - a.lastDustX, moveY = endpoint.y - a.lastDustY;
+      const movement = Math.hypot(moveX, moveY);
+      const direction = Math.atan2(moveY, moveX);
       for (const mote of a.dustSlots) {
         const time = now * mote.speed;
         mote.currentX = mote.baseX + Math.sin(time + mote.x) * a.extent * 0.006;
         mote.currentY = mote.baseY + Math.sin(time * 0.73 + mote.y) * a.extent * 0.006;
-        if (mote.active && distance >= mote.pathDistance &&
-            (distance > mote.pathDistance + radius || Math.hypot(mote.currentX - endpoint.x, mote.currentY - endpoint.y) >= radius)) mote.active = false;
-        if (!mote.active) available++;
+        if (mote.active && Math.hypot(mote.currentX - endpoint.x, mote.currentY - endpoint.y) >= radius) mote.active = false;
       }
-      let spawned = 0, segmentIndex = 0;
       for (let i = 0; i < a.dustCount; i++) {
         const mote = a.dustSlots[i], time = now * mote.speed;
         let x = mote.currentX, y = mote.currentY;
-        if (!mote.active && (first || spawnEnd > spawnStart)) {
-          let pathDistance;
-          if (first) {
-            const angle = Math.random() * Math.PI * 2;
-            const offset = Math.sqrt(Math.random()) * radius * 0.65;
-            x = endpoint.x + Math.cos(angle) * offset;
-            y = endpoint.y + Math.sin(angle) * offset;
-            pathDistance = distance;
-          } else {
-            pathDistance = THREE.MathUtils.lerp(spawnStart, spawnEnd, (spawned++ + 0.5) / available);
-            while (segmentIndex + 1 < a.segments.length &&
-                pathDistance >= a.segments[segmentIndex].start + a.segments[segmentIndex].length) segmentIndex++;
-            const segment = a.segments[segmentIndex];
-            const t = (pathDistance - segment.start) / segment.length;
-            const offset = (Math.random() - 0.5) * radius * 0.4;
-            const nx = -(segment.b[1] - segment.a[1]) / segment.length;
-            const ny = (segment.b[0] - segment.a[0]) / segment.length;
-            x = THREE.MathUtils.lerp(segment.a[0], segment.b[0], t) + nx * offset;
-            y = THREE.MathUtils.lerp(segment.a[1], segment.b[1], t) + ny * offset;
-          }
+        if (!mote.active && (first || movement > 0)) {
+          const angle = first ? Math.random() * Math.PI * 2 : direction + (Math.random() - 0.5) * Math.PI;
+          const offset = first ? Math.sqrt(Math.random()) * radius * 0.9 : radius * (0.9 + Math.random() * 0.08);
+          x = endpoint.x + Math.cos(angle) * offset;
+          y = endpoint.y + Math.sin(angle) * offset;
           mote.baseX = x - Math.sin(time + mote.x) * a.extent * 0.006;
           mote.baseY = y - Math.sin(time * 0.73 + mote.y) * a.extent * 0.006;
           mote.height = (0.08 + Math.random() * 0.78) * beamLength;
-          mote.pathDistance = pathDistance;
           mote.active = true;
         }
         if (!mote.active) {
@@ -934,12 +1067,12 @@ export class ZKnifeViewport extends HTMLElement {
           continue;
         }
         const light = Math.max(0, 1 - Math.hypot(x - endpoint.x, y - endpoint.y) / radius);
-        const intensity = light * light * 0.85 * beamPower;
+        const intensity = light * 0.85 * beamPower;
         dustPositions.setXYZ(i, x, y, a.z + mote.height + Math.sin(time * 0.57 + mote.z) * a.extent * 0.025);
         dustColors.setXYZ(i, intensity, intensity * 0.54, intensity * 0.26);
       }
       a.dustInitialized = true;
-      a.lastDustDistance = distance;
+      a.lastDustX = endpoint.x; a.lastDustY = endpoint.y;
       dustPositions.needsUpdate = true;
       dustColors.needsUpdate = true;
     }
@@ -985,6 +1118,7 @@ export class ZKnifeViewport extends HTMLElement {
       this.cancelOverlayInteraction();
       this.clearGroup(this.overlayGroup);
       this.overlayHandles = [];
+      this.handleLayer.replaceChildren();
       this.overlayModelId = null;
       return;
     }
@@ -1029,6 +1163,19 @@ export class ZKnifeViewport extends HTMLElement {
       this.overlayGroup.add(footprint);
     }
     if (editable) this.addOverlayHandles(paths, bounds);
+    for (const button of [...this.handleLayer.children]) if (!this.overlayHandles.some(handle => handle.button === button)) button.remove();
+    this.updateOverlayHandles();
+  }
+
+  setTransformPreview(paths, svgTransform) {
+    const points = [], edges = [];
+    for (const path of paths) {
+      const start = points.length;
+      for (const point of path.points) points.push(point);
+      for (let i = 1; i < path.points.length; i++) edges.push({ a: start + i - 1, b: start + i, knife: true });
+      if (path.closed) edges.push({ a: points.length - 1, b: start, knife: true });
+    }
+    this.setPreparedCut({ modelId: this.overlayModelId, bounds: this.bounds, svgTransform, graph: { points, edges }, bufferContours: [] });
   }
 
   ringContains(ring, point) {
@@ -1072,27 +1219,42 @@ export class ZKnifeViewport extends HTMLElement {
     const center = new THREE.Vector3((box.minX + box.maxX) / 2, (box.minY + box.maxY) / 2, z);
     const size = Math.max(...bounds.max.map((value, axis) => value - bounds.min[axis]), 1);
     const handleSize = Math.max(size * 0.025, 1);
-    this.addOverlayHandle('translate', center, handleSize * 1.2, 0x61afef);
-
-    for (const [x, y] of [
-      [box.minX, box.minY],
-      [box.minX, box.maxY],
-      [box.maxX, box.minY],
-      [box.maxX, box.maxY],
-    ]) {
-      this.addOverlayHandle('scale', new THREE.Vector3(x, y, z), handleSize, 0xffd166);
-    }
+    this.addOverlayHandle('translate', this.overlayDrag?.kind === 'translate' && this.overlayDrag.cursor ? this.overlayDrag.cursor : center, handleSize * 1.2, 0x61afef);
+    if (this.allowPatternScale !== false) this.addOverlayHandle('scale', new THREE.Vector3(box.maxX - handleSize * 2, box.maxY - handleSize * 2, z), handleSize, 0xffd166, Math.PI / 4);
+    if (Number.isFinite(this.patternRotation)) this.addOverlayHandle('rotate', new THREE.Vector3(box.minX + handleSize * 2, box.maxY - handleSize * 2, z), handleSize, 0xffd166);
   }
 
-  addOverlayHandle(kind, position, size, color) {
-    const geometry = new THREE.SphereGeometry(size, 16, 8);
-    const material = new THREE.MeshBasicMaterial({ color, depthTest: false });
-    const handle = new THREE.Mesh(geometry, material);
-    handle.position.copy(position);
-    handle.renderOrder = 10;
-    handle.userData.overlayHandleKind = kind;
-    this.overlayHandles.push(handle);
-    this.overlayGroup.add(handle);
+  addOverlayHandle(kind, position) {
+    const existing = this.handleLayer.querySelector(`[data-kind="${kind}"]`);
+    if (existing) {
+      this.overlayHandles.push({ kind, position, button: existing });
+      return;
+    }
+    const paths = {
+      translate: '<path d="M12 2 9 5h2v6H5V9l-3 3 3 3v-2h6v6H9l3 3 3-3h-2v-6h6v2l3-3-3-3v2h-6V5h2z"/>',
+      scale: '<path d="M14 3h7v7l-2-2-5 5-3-3 5-5zM10 21H3v-7l2 2 5-5 3 3-5 5z"/>',
+      rotate: '<path d="M19 8a8 8 0 1 0 1 7h-3a5 5 0 1 1-1-5l-3 2h8V4z"/>',
+    };
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'handle';
+    button.dataset.kind = kind;
+    button.setAttribute('aria-label', `${kind} pattern`);
+    button.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${paths[kind]}</svg>`;
+    this.handleLayer.append(button);
+    this.overlayHandles.push({ kind, position, button });
+  }
+
+  updateOverlayHandles() {
+    this.camera.updateMatrixWorld();
+    const rect = this.canvas.getBoundingClientRect();
+    for (const handle of this.overlayHandles) {
+      const point = this.overlayDrag?.kind === handle.kind && this.overlayDrag.cursor ? this.overlayDrag.cursor : handle.position;
+      const projected = point.clone().project(this.camera);
+      handle.button.hidden = !this.overlayGroup.visible || projected.z < -1 || projected.z > 1;
+      handle.button.style.left = `${(projected.x + 1) * rect.width / 2}px`;
+      handle.button.style.top = `${(1 - projected.y) * rect.height / 2}px`;
+    }
   }
 
   pointerToOverlayPoint(event) {
@@ -1127,9 +1289,8 @@ export class ZKnifeViewport extends HTMLElement {
     const point = this.pointerToOverlayPoint(event);
     if (!point) return;
 
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hit = this.raycaster.intersectObjects(this.overlayHandles, false)[0];
-    if (!hit) return;
+    const kind = event.target.closest?.('.handle')?.dataset.kind;
+    if (!kind) return;
 
     this.piecePointer = null;
 
@@ -1137,10 +1298,7 @@ export class ZKnifeViewport extends HTMLElement {
     this.controls.enabled = false;
     this.canvas.setPointerCapture(event.pointerId);
 
-    const kind = hit.object.userData.overlayHandleKind;
     const center = this.boundsCenter(this.bounds);
-    center.x += this.overlayTransform.offsetX;
-    center.y += this.overlayTransform.offsetY;
     center.z = point.z;
     this.overlayDrag = {
       pointerId: event.pointerId,
@@ -1149,6 +1307,7 @@ export class ZKnifeViewport extends HTMLElement {
       startTransform: { ...this.overlayTransform },
       center,
       startDistance: Math.max(point.distanceTo(center), 1e-6),
+      lastAngle: Math.atan2(point.y - center.y, point.x - center.x), rotation: this.patternRotation, startRotation: this.patternRotation,
     };
   }
 
@@ -1182,27 +1341,46 @@ export class ZKnifeViewport extends HTMLElement {
     if (!point) return;
 
     event.preventDefault();
+    this.overlayDrag.cursor = point;
+    this.updateOverlayHandles();
     const next = { ...this.overlayDrag.startTransform };
     if (this.overlayDrag.kind === 'translate') {
       next.offsetX += point.x - this.overlayDrag.startPoint.x;
       next.offsetY += point.y - this.overlayDrag.startPoint.y;
+    } else if (this.overlayDrag.kind === 'rotate') {
+      const angle = Math.atan2(point.y - this.overlayDrag.center.y, point.x - this.overlayDrag.center.x);
+      const delta = Math.atan2(Math.sin(angle - this.overlayDrag.lastAngle), Math.cos(angle - this.overlayDrag.lastAngle));
+      this.overlayDrag.rotation += delta * 180 / Math.PI;
+      this.overlayDrag.lastAngle = angle;
+      const radians = (this.overlayDrag.rotation - this.overlayDrag.startRotation) * Math.PI / 180;
+      const { offsetX, offsetY } = this.overlayDrag.startTransform;
+      this.overlayTransform = { ...next, offsetX: offsetX * Math.cos(radians) - offsetY * Math.sin(radians), offsetY: offsetX * Math.sin(radians) + offsetY * Math.cos(radians) };
+      this.overlayDrag.moved = true;
+      this.dispatchEvent(new CustomEvent('patternrotationchange', { bubbles: true, composed: true, detail: { rotation: this.overlayDrag.rotation, transform: this.overlayTransform, dragging: true } }));
+      return;
     } else {
       const distance = point.distanceTo(this.overlayDrag.center);
-      next.scale = Math.min(Math.max(this.overlayDrag.startTransform.scale * (distance / this.overlayDrag.startDistance), 0.01), 100);
+      next.scale = Math.min(Math.max(this.overlayDrag.startTransform.scale * (distance / this.overlayDrag.startDistance), 0.1), 100);
     }
     this.overlayTransform = next;
+    this.overlayDrag.cursor = point;
+    this.overlayDrag.moved = true;
     this.dispatchEvent(new CustomEvent('svgtransformchange', {
       bubbles: true,
       composed: true,
-      detail: { transform: next },
+      detail: { transform: next, dragging: true },
     }));
   }
 
   handlePointerUp(event) {
     if (this.cutAnimation) return;
     if (this.overlayDrag?.pointerId === event.pointerId) {
+      const { moved, kind, rotation } = this.overlayDrag, transform = { ...this.overlayTransform };
       this.piecePointer = null;
       this.cancelOverlayInteraction();
+      if (moved) this.dispatchEvent(new CustomEvent(kind === 'rotate' ? 'patternrotationchange' : 'svgtransformchange', {
+        bubbles: true, composed: true, detail: kind === 'rotate' ? { rotation, transform, dragging: false } : { transform, dragging: false },
+      }));
       return;
     }
     const pointer = this.piecePointer;
@@ -1319,6 +1497,7 @@ export class ZKnifeViewport extends HTMLElement {
     this.cancelCutAnimation();
     this.cancelOverlayInteraction();
     this.overlayHandles = [];
+    this.handleLayer.replaceChildren();
     this.overlayModelId = null;
     this.clearMeshes();
     this.clearGroup(this.overlayGroup);
@@ -1382,6 +1561,7 @@ export class ZKnifeViewport extends HTMLElement {
     this.updateCutAnimation(now);
     const transition = this.inspectionTransition;
     this.updateInspectionTransition(now);
+    this.updateOverlayHandles();
     this.focusRenderer.render(this.scene, this.camera, this.pieceMeshes, this.visualPieceIndex, this.focusAmount);
     // Exclude the first cached-backdrop render from the motion duration.
     if (transition && transition === this.inspectionTransition && transition.started === null) transition.started = performance.now();

@@ -6,6 +6,7 @@ import { makeBoxMesh, boxStl, combineMeshes, makeHollowCubeMesh, meshToAsciiStl 
 import { fitPatternToBed, generatePatternSvg } from '../src/svg/patterns.js';
 import '../src/components/zknife-viewport.js';
 import '../src/components/zknife-app.js';
+import { resolveSvgPaths } from '../src/svg/simple-svg.js';
 
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const near = (value, expected, tolerance = 0.1) => check(Math.abs(value - expected) <= tolerance, `${value} != ${expected} ± ${tolerance}`);
@@ -222,7 +223,9 @@ test('laser cut traces disconnected segments by length and restores the camera',
     ] },
   };
   try {
-    viewport.setSourceMesh([{ positions: new Float32Array([0,-10,-5, 140,-10,-5, 0,10,5]) }], bounds);
+    viewport.setSourceMesh([{ positions: new Float32Array([
+      0,-10,5, 140,-10,5, 0,10,5, 140,-10,5, 140,10,5, 0,10,5,
+    ]) }], bounds);
     viewport.setPreparedCut(spec);
     viewport.camera.position.set(170, 130, 220);
     viewport.camera.lookAt(viewport.controls.target);
@@ -234,8 +237,9 @@ test('laser cut traces disconnected segments by length and restores the camera',
       bloomChanges.push(enabled);
       return setBloomEnabled.call(this, enabled);
     };
-    viewport.startCutAnimation(spec);
+    const startup = viewport.startCutAnimation(spec);
     if (viewport.reducedMotion.matches) {
+      await startup;
       check(!viewport.cutAnimation, 'reduced motion started a decorative animation');
       await viewport.finishCutAnimation();
     } else {
@@ -247,10 +251,17 @@ test('laser cut traces disconnected segments by length and restores the camera',
       near(a.pivot.rotation.x, 0, 1e-9);
       near(a.plate.material.opacity, 0, 1e-9);
       const plateStart = a.plate.position.x, plateCenter = (bounds.min[0] + bounds.max[0]) / 2;
-      check(plateStart < plateCenter, 'plate did not start outside the cutting position');
+      near(plateStart, plateCenter, 1e-8);
+      // Keep the remaining clock-driven assertions deterministic while projection finishes.
+      const update = viewport.updateCutAnimation;
+      viewport.updateCutAnimation = () => {};
+      try { await startup; }
+      finally { viewport.updateCutAnimation = update; }
+      a.started = performance.now();
+      a.progressStarted = a.started;
       viewport.updateCutAnimation(a.started + 600);
       check(a.pivot.rotation.x < 0 && a.pivot.rotation.x > -Math.PI * 65 / 180, 'model did not move into the cutting pose');
-      check(a.plate.position.x > plateStart && a.plate.position.x < plateCenter, 'plate did not move into place');
+      near(a.plate.position.x, plateCenter, 1e-8);
       near(a.plate.material.opacity, 0.5, 1e-8);
       viewport.updateCutAnimation(a.started + 1200);
       near(a.plate.position.x, plateCenter, 1e-8);
@@ -260,7 +271,9 @@ test('laser cut traces disconnected segments by length and restores the camera',
       check(cuttingView.y > 0 && cuttingView.dot(surfaceNormal) > 0.65 && cuttingView.dot(surfaceNormal) < 0.9,
         'camera is not looking down at an upward-facing table');
       const cuttingPosition = viewport.camera.position.clone();
-      check(a.trailGeometry.drawRange.count === 0 && !a.beam.visible, 'zero progress rendered a trail');
+      check(a.progress.value === 0 && !a.beam.visible, 'zero progress rendered a trail');
+      viewport.updateCutAnimation(a.started + 1300);
+      check(a.fraction > 0 && a.fraction < 0.06 && a.beam.visible, 'laser did not start after entering the cutting pose');
       viewport.setCutAnimationProgress(0.5);
       viewport.updateCutAnimation(a.progressStarted + 300);
       near(a.fraction, 0.25, 1e-9);
@@ -276,21 +289,18 @@ test('laser cut traces disconnected segments by length and restores the camera',
       viewport.updateCutAnimation(a.progressStarted + 520);
       check(viewport.camera.position.distanceTo(cuttingPosition) > 0.01, 'camera did not move during the cut');
       check(a.fraction > 0.25 && a.fraction < 1, 'reported progress did not advance the trace');
-      check(a.trailGeometry.drawRange.count === 12 && a.beam.visible, 'half progress did not reach the second segment');
-      const trail = a.trailGeometry.attributes.position, beam = a.beam.geometry.attributes.position;
-      near(trail.getX(0), 0, 1e-6);
-      near(trail.getX(2), 10, 1e-6);
-      near(trail.getX(6), 100, 1e-6);
-      near(trail.getX(8), 100 + a.fraction * 40 - 10, 1e-5);
-      near(beam.getX(0), (trail.getX(8) + trail.getX(11)) / 2, 1e-6);
-      near(beam.getY(0), (trail.getY(8) + trail.getY(11)) / 2, 1e-6);
-      near(beam.getZ(0), trail.getZ(8), 1e-6);
+      check(a.progress.value > 10 && a.progress.value < 40 && a.beam.visible, 'half progress did not reach the second segment');
+      const beam = a.beam.geometry.attributes.position;
+      near(beam.getX(0), 100 + a.fraction * 40 - 10, 1e-5);
+      near(beam.getY(0), 0, 1e-6);
       a.content.updateWorldMatrix(true, false);
       const beamTop = a.content.localToWorld(viewport.camera.position.clone().set(beam.getX(1), beam.getY(1), beam.getZ(1)));
       const cameraForward = viewport.camera.position.clone().set(0, 0, -1).applyQuaternion(viewport.camera.quaternion);
       check(beamTop.sub(viewport.camera.position).dot(cameraForward) < 0, 'beam does not extend behind the camera');
       const heat = a.glow.geometry.attributes.color;
-      const hot = heat.getX(1) + heat.getY(1) + heat.getZ(1);
+      let hotIndex = 0;
+      for (let i = 1; i < heat.count; i++) if (heat.getX(i) > heat.getX(hotIndex)) hotIndex = i;
+      const hot = heat.getX(hotIndex) + heat.getY(hotIndex) + heat.getZ(hotIndex);
       check(hot > 0, 'newly cut trail did not glow');
       check(a.dust.visible && a.dustGeometry.drawRange.count > 0, 'beam has no visible dust');
       const dustPositions = a.dustGeometry.attributes.position;
@@ -338,12 +348,21 @@ test('laser cut traces disconnected segments by length and restores the camera',
       viewport.setCutAnimationProgress(0.1);
       viewport.updateCutAnimation(a.progressStarted + 3000);
       check(a.fraction >= predicted && a.fraction < 1, 'lower report regressed or completed the trace');
-      const cooled = heat.getX(1) + heat.getY(1) + heat.getZ(1);
+      const cooled = heat.getX(hotIndex) + heat.getY(hotIndex) + heat.getZ(hotIndex);
       check(cooled < hot * 0.1, 'older trail did not cool');
       viewport.setCutAnimationProgress(1);
       viewport.updateCutAnimation(a.progressStarted + 10000);
       near(a.fraction, 1, 1e-9);
-      near(trail.getX(8), 130, 1e-6);
+      near(a.progress.value, 40, 1e-6);
+      const random = Math.random;
+      try {
+        Math.random = () => 0;
+        viewport.updateCutAnimation(a.progressStarted + 11000);
+        check(!a.beam.visible && !a.impactLight.visible, 'stationary beam did not blink off');
+        viewport.updateCutAnimation(a.progressStarted + 11100);
+        check(a.beam.visible && a.impactLight.visible && a.beam.material.opacity === 0.9,
+          'stationary beam did not blink back on at full brightness');
+      } finally { Math.random = random; }
       const finished = viewport.finishCutAnimation();
       viewport.cancelCutAnimation();
       await finished;
@@ -356,24 +375,113 @@ test('laser cut traces disconnected segments by length and restores the camera',
     near(viewport.camera.far, farPlane, 1e-8);
 
     const empty = { ...spec, graph: { points:[[0,0]], edges:[{ a:0, b:0, knife:true }] } };
-    viewport.startCutAnimation(empty);
+    await viewport.startCutAnimation(empty);
     if (viewport.cutAnimation) {
       const a = viewport.cutAnimation;
       viewport.setCutAnimationProgress(1);
       viewport.updateCutAnimation(a.progressStarted + 300);
-      check(a.trailGeometry.drawRange.count === 0 && !a.beam.visible && a.dustGeometry.drawRange.count === 0,
+      check(a.trailGeometry.attributes.position.count === 0 && !a.beam.visible && a.dustGeometry.drawRange.count === 0,
         'zero-length graph rendered laser effects');
       viewport.cancelCutAnimation();
     }
     const preference = viewport.reducedMotion;
     viewport.reducedMotion = { matches:true };
     try {
-      viewport.startCutAnimation(spec);
+      await viewport.startCutAnimation(spec);
       check(!viewport.cutAnimation, 'reduced motion created laser effects');
       check(bloomChanges.at(-1) !== true, 'reduced motion enabled bloom');
       await viewport.finishCutAnimation();
     } finally { viewport.reducedMotion = preference; }
   } finally { viewport.remove(); }
+});
+
+test('cut entrance and laser start while surface projection is pending', async () => {
+  const viewport = document.createElement('zknife-viewport');
+  viewport.style.cssText = 'position:fixed;left:-1000px;width:320px;height:240px';
+  document.body.append(viewport);
+  const bounds = { min:[0,0,0], max:[100,20,9] };
+  const spec = { bounds, clearance:1, graph:{ points:[[5,10],[95,10]], edges:[{ a:0, b:1, knife:true }] } };
+  const preference = viewport.reducedMotion;
+  const delayProjection = () => {
+    const NativeWorker = window.Worker;
+    let release, ready;
+    const messageReady = new Promise(resolve => { ready = resolve; });
+    window.Worker = class extends NativeWorker {
+      set onmessage(handler) {
+        super.onmessage = event => {
+          release = () => handler(event);
+          ready();
+        };
+      }
+    };
+    let startup;
+    try { startup = viewport.startCutAnimation(spec); }
+    finally { window.Worker = NativeWorker; }
+    return { startup, messageReady, release: () => release() };
+  };
+  try {
+    viewport.setSourceMesh([{ positions:new Float32Array([
+      0,0,2, 40,0,6, 0,20,2, 40,0,6, 40,20,6, 0,20,2,
+      60,0,9, 100,0,7, 60,20,9, 100,0,7, 100,20,7, 60,20,9,
+    ]) }], bounds);
+    viewport.reducedMotion = { matches:false };
+    const delayed = delayProjection();
+    let settled = false;
+    delayed.startup.then(() => { settled = true; }, () => { settled = true; });
+    const animation = viewport.cutAnimation;
+    check(animation && !viewport.controls.enabled, 'pose did not start before surface projection');
+    viewport.updateCutAnimation(animation.started + 600);
+    check(animation.pivot.rotation.x < 0 && animation.plate.material.opacity > 0,
+      'entrance did not move while projection was pending');
+    viewport.setCutAnimationProgress(0.4);
+    viewport.updateCutAnimation(animation.started + 1300);
+    check(animation.beam.visible && animation.fraction > 0, 'laser did not start at the end of the entrance');
+    check(animation.glow.geometry.attributes.color.array.some(value => value > 0), 'temporary trail did not glow while projection was pending');
+    check(!settled && viewport.cutStartup, 'surface projection was not held pending during the entrance');
+    const fraction = animation.fraction;
+    await Promise.race([
+      delayed.messageReady,
+      delayed.startup.then(() => { throw new Error('projection settled before its message was released'); }),
+    ]);
+    delayed.release();
+    check(await delayed.startup, 'surface projection did not finish');
+    check(viewport.cutAnimation === animation && animation.fraction >= fraction && animation.progressTarget === 0.4,
+      'installing the projected trail reset the animation or worker progress');
+    viewport.updateCutAnimation(animation.lastFrameAt + 1);
+    check(animation.glow.geometry.attributes.color.array.some(value => value > 0),
+      'glow disappeared when the projected trail replaced the temporary trail');
+    viewport.completeCutAnimation();
+    const positions = viewport.cutMarks?.geometry.attributes.position;
+    check(positions?.count, 'projected marks were not retained');
+    let left = 0, right = 0;
+    for (let i = 0; i + 2 < positions.count; i += 3) {
+      const xs = [positions.getX(i), positions.getX(i + 1), positions.getX(i + 2)];
+      const ys = [positions.getY(i), positions.getY(i + 1), positions.getY(i + 2)];
+      if (Math.abs((xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0])) < 1e-8) continue;
+      check(Math.max(...xs) <= 40.2 || Math.min(...xs) >= 59.8, 'projected mark bridged the surface gap');
+      const x = (xs[0] + xs[1] + xs[2]) / 3;
+      const z = (positions.getZ(i) + positions.getZ(i + 1) + positions.getZ(i + 2)) / 3;
+      const surface = x < 50 ? 2 + x * 0.1 : 12 - x * 0.05;
+      check(Math.abs(z - surface) < 0.3, 'retained mark did not follow the projected surface');
+      if (x < 35) left++; else if (x > 65) right++;
+    }
+    check(left && right, 'projected marks did not cover both surface patches');
+
+    const cancelled = delayProjection();
+    check(viewport.cutAnimation, 'second pose did not start immediately');
+    await Promise.race([
+      cancelled.messageReady,
+      cancelled.startup.then(() => { throw new Error('projection settled before cancellation'); }),
+    ]);
+    viewport.cancelCutAnimation();
+    cancelled.release();
+    check(!await cancelled.startup && !viewport.cutAnimation && !viewport.cutMarks && viewport.controls.enabled,
+      'late projection revived a cancelled animation');
+  } finally {
+    viewport.cancelCutAnimation();
+    viewport.reducedMotion = preference;
+    viewport.remove();
+  }
 });
 
 test('laser cut retains marks at the configured width until cleared', async () => {
@@ -383,17 +491,21 @@ test('laser cut retains marks at the configured width until cleared', async () =
   const bounds = { min:[0,0,0], max:[100,100,10] };
   const spec = { bounds, clearance:4, graph:{ points:[[10,50],[90,50]], edges:[{ a:0, b:1, knife:true }] } };
   try {
-    viewport.setSourceMesh([{ positions:new Float32Array([0,0,0, 100,0,0, 0,100,10]) }], bounds);
-    viewport.startCutAnimation(spec);
+    viewport.setSourceMesh([{ positions:new Float32Array([
+      0,0,0, 100,0,0, 0,100,10, 100,0,0, 100,100,10, 0,100,10,
+    ]) }], bounds);
+    await viewport.startCutAnimation(spec);
     const animation = viewport.cutAnimation;
     if (animation) {
       viewport.setCutAnimationProgress(1);
       viewport.updateCutAnimation(animation.progressStarted + animation.progressDuration);
-      const p = animation.trailGeometry.attributes.position;
-      near(Math.hypot(p.getX(0) - p.getX(1), p.getY(0) - p.getY(1)), 4, 1e-5);
-      const glow = animation.glow.geometry.attributes.position;
-      const glowWidth = Math.hypot(glow.getX(0) - glow.getX(7), glow.getY(0) - glow.getY(7));
-      check(glowWidth > 4, 'glowing cut is not wider than the configured black mark');
+      const width = geometry => {
+        const positions = geometry.attributes.position;
+        const ys = Array.from({ length:positions.count }, (_, i) => positions.getY(i));
+        return Math.max(...ys) - Math.min(...ys);
+      };
+      near(width(animation.trailGeometry), 4, 1e-5);
+      check(width(animation.glow.geometry) > 4, 'glowing cut is not wider than the configured black mark');
       const finished = viewport.finishCutAnimation();
       viewport.updateCutAnimation(animation.progressStarted + 500);
       viewport.updateCutAnimation(animation.returnStarted + 450);
@@ -402,14 +514,71 @@ test('laser cut retains marks at the configured width until cleared', async () =
       await viewport.finishCutAnimation();
     }
     const marks = viewport.cutMarks;
-    check(marks && marks.parent && marks.geometry.drawRange.count === 6, 'finished cut did not retain its marks');
+    check(marks && marks.parent && marks.geometry.attributes.position.count > 0, 'finished cut did not retain its marks');
     const p = marks.geometry.attributes.position;
-    near(Math.hypot(p.getX(0) - p.getX(1), p.getY(0) - p.getY(1)), 4, 1e-5);
+    const ys = Array.from({ length:p.count }, (_, i) => p.getY(i));
+    near(Math.max(...ys) - Math.min(...ys), 4, 1e-5);
     viewport.setPieces([{ positions:new Float32Array([0,0,0, 100,0,0, 0,100,10]) }], bounds, { frame:false });
     check(viewport.cutMarks === marks && marks.parent, 'preview replacement removed marks before separation');
     viewport.clearCutMarks();
     check(!viewport.cutMarks && !marks.parent, 'cut marks were not cleared');
   } finally { viewport.remove(); }
+});
+
+test('laser marks follow sloped source surfaces and leave gaps unmarked', async () => {
+  const viewport = document.createElement('zknife-viewport');
+  viewport.style.cssText = 'position:fixed;left:-1000px;width:320px;height:240px';
+  document.body.append(viewport);
+  const bounds = { min:[0,0,0], max:[100,20,9] };
+  const spec = { bounds, clearance:1, graph:{ points:[[5,10],[95,10]], edges:[{ a:0, b:1, knife:true }] } };
+  const preference = viewport.reducedMotion;
+  try {
+    // Two separate sloped patches, with no material between x=40 and x=60.
+    viewport.setSourceMesh([{ positions:new Float32Array([
+      0,0,2, 40,0,6, 0,20,2, 40,0,6, 40,20,6, 0,20,2,
+      60,0,9, 100,0,7, 60,20,9, 100,0,7, 100,20,7, 60,20,9,
+    ]) }], bounds);
+    viewport.reducedMotion = { matches:false };
+    await viewport.startCutAnimation(spec);
+    const animation = viewport.cutAnimation;
+    check(animation, 'laser animation did not start');
+    viewport.setCutAnimationProgress(1);
+    viewport.updateCutAnimation(animation.progressStarted + animation.progressDuration);
+
+    const checkSurface = (geometry, label) => {
+      const positions = geometry.attributes.position;
+      let left = 0, right = 0;
+      for (let i = geometry.drawRange.start; i + 2 < Math.min(positions.count, geometry.drawRange.start + geometry.drawRange.count); i += 3) {
+        const xs = [positions.getX(i), positions.getX(i + 1), positions.getX(i + 2)];
+        const ys = [positions.getY(i), positions.getY(i + 1), positions.getY(i + 2)];
+        const area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0]);
+        if (Math.abs(area) < 1e-8) continue;
+        const min = Math.min(...xs), max = Math.max(...xs);
+        // The 90-unit path is sampled at roughly 1/1024 intervals; allow
+        // two intervals at either edge but no bridge across the gap.
+        check(max <= 40.2 || min >= 59.8, `${label} spans the surface gap`);
+        const x = (xs[0] + xs[1] + xs[2]) / 3;
+        const z = (positions.getZ(i) + positions.getZ(i + 1) + positions.getZ(i + 2)) / 3;
+        const surface = x < 50 ? 2 + x * 0.1 : 12 - x * 0.05;
+        check(Math.abs(z - surface) < 0.3, `${label} is not near the sloped surface at x=${x}: z=${z}`);
+        if (x < 35) left++; else if (x > 65) right++;
+      }
+      check(left && right, `${label} did not cover both surface patches`);
+    };
+    checkSurface(animation.trailGeometry, 'dark trail');
+    checkSurface(animation.glow.geometry, 'glowing trail');
+    const finished = viewport.finishCutAnimation();
+    viewport.updateCutAnimation(animation.progressStarted + 500);
+    viewport.updateCutAnimation(animation.returnStarted + 450);
+    await finished;
+    check(viewport.cutMarks?.parent, 'finished cut did not retain marks');
+    checkSurface(viewport.cutMarks.geometry, 'retained marks');
+    viewport.clearCutMarks();
+    check(!viewport.cutMarks, 'surface marks were not cleared');
+  } finally {
+    viewport.reducedMotion = preference;
+    viewport.remove();
+  }
 });
 
 test('laser cut spawns dust ahead and lights it as the beam approaches', async () => {
@@ -420,7 +589,7 @@ test('laser cut spawns dust ahead and lights it as the beam approaches', async (
   const spec = { bounds, graph: { points:[[0,50],[100,50]], edges:[{ a:0, b:1, knife:true }] } };
   try {
     viewport.setSourceMesh([{ positions: new Float32Array([0,0,0, 100,0,0, 0,100,10]) }], bounds);
-    viewport.startCutAnimation(spec);
+    await viewport.startCutAnimation(spec);
     const a = viewport.cutAnimation;
     if (!a) return; // Reduced motion has no decorative effects.
     viewport.setCutAnimationProgress(0.2);
@@ -444,8 +613,9 @@ test('laser cut spawns dust ahead and lights it as the beam approaches', async (
     viewport.setCutAnimationProgress(0.7);
     viewport.updateCutAnimation(a.progressStarted + a.progressDuration);
     check(Math.hypot(positions.getX(index) - x, positions.getY(index) - y) > 30, 'distant mote was not replaced');
-    check(positions.getX(index) - beam.getX(0) > a.extent * 0.1 &&
-      positions.getX(index) - beam.getX(0) < a.extent * 0.12, 'new dust did not spawn ahead of the moving beam');
+    check(positions.getX(index) > beam.getX(0) &&
+      Math.hypot(positions.getX(index) - beam.getX(0), positions.getY(index) - beam.getY(0)) < a.extent * 0.12,
+      'new dust did not spawn within the leading edge of the radius');
     check(a.dustSlots.filter(slot => slot.active).length === a.dustCount, 'dust density dropped as the beam moved');
     const lit = a.dustSlots.filter((slot, i) => colors.getX(i) > 0.01);
     check(lit.length > a.dustCount / 4, 'moving beam did not illuminate a distributed dust field');
@@ -477,6 +647,214 @@ async function laserTestApp() {
     throw error;
   }
 }
+
+test('rotating a generated square pattern preserves its cell size', async () => {
+  const { app, waitFor } = await laserTestApp();
+  try {
+    const spacing = () => {
+      const paths = resolveSvgPaths(app.patternSvgForTransform(), { modelBounds: app.state.bounds }).paths;
+      const lines = paths.map(({ points: [a, b] }) => {
+        const dx = b[0] - a[0], dy = b[1] - a[1], length = Math.hypot(dx, dy);
+        return { a, nx: -dy / length, ny: dx / length };
+      });
+      let best = Infinity;
+      for (let i = 0; i < lines.length; i++) for (let j = i + 1; j < lines.length; j++) {
+        const a = lines[i], b = lines[j];
+        if (Math.abs(a.nx * b.ny - a.ny * b.nx) > 1e-8) continue;
+        const distance = Math.abs((b.a[0] - a.a[0]) * a.nx + (b.a[1] - a.a[1]) * a.ny);
+        if (distance > 1e-6) best = Math.min(best, distance);
+      }
+      return best;
+    };
+    const original = spacing();
+    app.patternRotationInput.value = '45';
+    app.patternRotationInput.dispatchEvent(new Event('input', { bubbles: true }));
+    app.patternRotationInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    near(spacing(), original, 1e-6);
+  } finally { app.remove(); }
+});
+
+test('pattern icon choices and rotation control update the cut preview', async () => {
+  const { app, waitFor } = await laserTestApp();
+  try {
+    const choices = app.patternShapePicker.querySelectorAll('button[data-shape]');
+    check(choices.length === 9 && [...choices].every(button => button.getAttribute('aria-label') &&
+      button.textContent.trim() === (button.dataset.shape === 'svg' ? 'SVG' : '')),
+      'shape choices do not have the expected accessible labels');
+    const triangle = app.patternShapePicker.querySelector('[data-shape="triangle"]');
+    triangle.click();
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    check(triangle.getAttribute('aria-pressed') === 'true' && app.state.patternShape === 'triangle', 'shape choice did not update');
+    const beforeRotation = app.preparedCut;
+    app.patternRotationRange.value = '45';
+    app.patternRotationRange.dispatchEvent(new Event('input', { bubbles: true }));
+    check(app.patternRotationInput.value === '45', 'rotation range did not update exact input');
+    app.patternRotationRange.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => app.preparedCut && app.preparedCut !== beforeRotation && !app.state.isPreparing);
+    check(app.patternRotationRange.value === '45', 'rotation control did not retain the selected angle');
+    app.patternRotationInput.value = '-12.5';
+    app.patternRotationInput.dispatchEvent(new Event('input', { bubbles: true }));
+    check(Number(app.patternRotationRange.value) === 348, 'exact rotation did not synchronize the visual control');
+    app.patternRotationInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    const svg = app.patternShapePicker.querySelector('[data-shape="svg"]');
+    svg.click();
+    check(!app.svgOptions.hidden && app.generatedOptions.hidden && svg.getAttribute('aria-pressed') === 'true',
+      'SVG choice did not reveal file input');
+  } finally { app.remove(); }
+});
+
+test('new generated pattern choices prepare cuts', async () => {
+  const { app, waitFor } = await laserTestApp();
+  try {
+    for (const shape of ['trapezoid', 'brick']) {
+      const previous = app.preparedCut;
+      const button = app.patternShapePicker.querySelector(`[data-shape="${shape}"]`);
+      check(button, `${shape} choice is missing`);
+      button.click();
+      await waitFor(() => app.preparedCut && app.preparedCut !== previous && !app.state.isPreparing);
+      check(button.getAttribute('aria-pressed') === 'true' && app.state.patternShape === shape,
+        `${shape} choice did not update`);
+      check(app.preparedCut.graph.edges.some(edge => edge.knife), `${shape} did not prepare a cut`);
+    }
+  } finally { app.remove(); }
+});
+
+test('translated generated patterns cover the full model', async () => {
+  const { app, waitFor } = await laserTestApp();
+  try {
+    const original = app.preparedCut;
+    app.svgOffsetXInput.value = '263';
+    app.svgOffsetYInput.value = '-197';
+    app.svgOffsetXInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => app.preparedCut && app.preparedCut !== original && !app.state.isPreparing);
+    const spec = app.preparedCut;
+    check(spec.svgTransform.offsetX === 263 && spec.svgTransform.offsetY === -197, 'translation was not applied');
+    for (const axis of [0, 1]) for (const wall of [spec.bounds.min[axis], spec.bounds.max[axis]]) {
+      check(spec.graph.edges.some(edge => edge.knife && [edge.a, edge.b].some(i => Math.abs(spec.graph.points[i][axis] - wall) < 1e-6)),
+        `translated pattern does not reach boundary ${axis}:${wall}`);
+    }
+  } finally { app.remove(); }
+});
+
+test('dragging shows live pattern lines before preparing on release', async () => {
+  const { app, waitFor } = await laserTestApp();
+  const viewport = app.viewport, client = app.geometryClient, prepare = client.prepare;
+  let calls = 0;
+  client.prepare = (...args) => { calls++; return prepare.apply(client, args); };
+  try {
+    const originalHandles = new Map(viewport.overlayHandles.map(handle => [handle.kind, handle.button]));
+    const transform = { ...app.state.svgTransform, offsetX: 13, offsetY: 7 };
+    viewport.dispatchEvent(new CustomEvent('svgtransformchange', { detail: { transform, dragging: true } }));
+    await waitFor(() => viewport.overlayTransform.offsetX === 13 && app.preparationFrame === null);
+    check(calls === 0 && !app.preparedCut, 'dragging waited for canonical preparation');
+    check(viewport.overlayHandles.some(handle => handle.kind === 'translate' && handle.button instanceof HTMLButtonElement), 'translation arrow is missing');
+    check(!viewport.overlayHandles.some(handle => handle.kind === 'scale'), 'bed fit should disable the scale handle');
+    check(viewport.overlayHandles.every(handle => originalHandles.get(handle.kind) === handle.button), 'drag preview replaced overlay icons');
+    const lines = viewport.overlayGroup.children.filter(item => item.isLine);
+    check(lines.some(line => Math.abs(line.geometry.attributes.position.getX(0) - 13) < 0.01),
+      'drag preview did not move the pattern');
+    viewport.dispatchEvent(new CustomEvent('svgtransformchange', { detail: { transform, dragging: false } }));
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    check(calls === 1 && app.preparedCut.svgTransform.offsetX === 13, 'release did not prepare the final transform');
+  } finally { client.prepare = prepare; app.remove(); }
+});
+
+test('bed fit locks scale and free scaling restores it', async () => {
+  const { app, waitFor } = await laserTestApp();
+  try {
+    check(app.fitToBedInput.checked && app.svgScaleInput.disabled, 'bed fit was not enabled by default');
+    check(!app.viewport.overlayHandles.some(handle => handle.kind === 'scale'), 'scale handle was not locked');
+    app.fitToBedInput.click();
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    check(!app.svgScaleInput.disabled && app.viewport.overlayHandles.some(handle => handle.kind === 'scale'), 'free scaling was not enabled');
+    app.svgScaleInput.value = '0.7';
+    app.svgScaleInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    check(app.state.svgTransform.scale === 0.7, 'free scale was not applied');
+    app.fitToBedInput.click();
+    await waitFor(() => app.preparedCut && !app.state.isPreparing);
+    check(app.svgScaleInput.disabled && app.state.svgTransform.scale === 1, 'bed fit did not restore fitted scale');
+  } finally { app.remove(); }
+});
+
+test('cut progress paints before visual startup while the worker runs', async () => {
+  const { app, waitFor } = await laserTestApp();
+  const viewport = app.viewport, client = app.geometryClient;
+  const originalCut = client.cut, originalCancel = client.cancel;
+  const originalStart = viewport.startCutAnimation, originalProgress = viewport.setCutAnimationProgress;
+  let rejectWorker, releaseStart, startupEntered = false, painted = false;
+  const trace = [];
+  try {
+    requestAnimationFrame(() => setTimeout(() => {
+      const rect = app.cutProgress.getBoundingClientRect();
+      painted = !app.cutProgress.hidden && getComputedStyle(app.cutProgress).display !== 'none' &&
+        rect.width > 0 && rect.height > 0;
+    }, 0));
+    client.cut = options => {
+      options.onProgress({ stage: 'partitioning-source', completed: 2, total: 10 });
+      return new Promise((resolve, reject) => { rejectWorker = reject; });
+    };
+    client.cancel = () => rejectWorker?.(new Error('cancelled worker'));
+    viewport.setCutAnimationProgress = value => { trace.push(value); };
+    viewport.startCutAnimation = () => {
+      startupEntered = true;
+      check(painted, 'visual startup ran before cut progress had a paint opportunity');
+      check(rejectWorker, 'visual startup delayed the cutting worker');
+      return new Promise(resolve => { releaseStart = resolve; });
+    };
+    const cut = app.cut();
+    await waitFor(() => startupEntered);
+    check(app.state.isCutting && !app.cutProgress.hidden, 'pending visual startup hid cut progress');
+    check(trace.length === 2 && trace[1] === 0.2, 'worker progress before visual startup was not retained');
+    app.invalidateInputs();
+    releaseStart(false);
+    await cut;
+    check(!app.state.isCutting && !app.state.cutResult && app.cutProgress.hidden,
+      'cancelling pending visual startup left a cut active');
+  } finally {
+    client.cut = originalCut;
+    client.cancel = originalCancel;
+    viewport.startCutAnimation = originalStart;
+    viewport.setCutAnimationProgress = originalProgress;
+    app.remove();
+  }
+});
+
+test('visual startup failure cancels the worker and discards its operation', async () => {
+  const { app } = await laserTestApp();
+  const viewport = app.viewport, client = app.geometryClient;
+  const originalCut = client.cut, originalCancel = client.cancel, originalStart = viewport.startCutAnimation;
+  let rejectWorker, cancelled = false, discarded = false, session, originalDiscard;
+  try {
+    client.cut = () => {
+      session = app.workspaceSession;
+      originalDiscard = session.discard;
+      session.discard = function (...args) {
+        discarded = true;
+        return originalDiscard.apply(this, args);
+      };
+      return new Promise((resolve, reject) => { rejectWorker = reject; });
+    };
+    client.cancel = () => {
+      cancelled = true;
+      rejectWorker?.(new Error('cancelled worker'));
+    };
+    viewport.startCutAnimation = async () => { throw new Error('visual setup failed'); };
+    await app.cut();
+    check(cancelled && discarded, 'visual failure did not cancel and clean up the worker operation');
+    check(!app.state.isCutting && !app.state.cutResult && app.cutProgress.hidden,
+      'visual failure left the cut active');
+    check(app.status.textContent.includes('visual setup failed'), 'visual failure was not reported');
+  } finally {
+    if (session && originalDiscard) session.discard = originalDiscard;
+    client.cut = originalCut;
+    client.cancel = originalCancel;
+    viewport.startCutAnimation = originalStart;
+    app.remove();
+  }
+});
 
 test('laser cut progress follows only current partition batches and cancellation restores the source', async () => {
   const { app, waitFor } = await laserTestApp();
@@ -640,6 +1018,36 @@ test('new cuts animate to 5% spacing and respect later user adjustments', async 
     await waitFor(() => app.preparedCut && !app.state.isPreparing);
     await app.cut();
     check(app.state.cutResult?.status === 'cut', 'cut did not produce regions');
+    const clickRegion = selector => {
+      const button = app.pieceList.querySelector(selector);
+      check(button && !button.disabled, `missing enabled ${selector}`);
+      (button.querySelector('span, svg') || button).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    };
+    clickRegion('[data-piece-select="0"]');
+    check(app.state.selectedPieceIndex === 0, 'region selection failed');
+    clickRegion('[data-piece-select="0"]');
+    check(app.state.selectedPieceIndex === null, 'region selection did not toggle off');
+    clickRegion('[data-piece-toggle="0"]');
+    check(app.state.pieceVisible[0] === false, 'region visibility did not toggle');
+    clickRegion('[data-piece-isolate="0"]');
+    check(app.state.isolation?.index === 0 && app.state.pieceVisible[0], 'region isolation failed');
+    clickRegion('[data-piece-isolate="0"]');
+    check(app.state.isolation === null && !app.state.pieceVisible[0], 'region isolation did not restore visibility');
+    let exported = null;
+    const exportPiece = app.exportPiece;
+    app.exportPiece = index => { exported = index; };
+    clickRegion('[data-piece="0"]');
+    check(exported === 0, 'region export did not dispatch');
+    app.state.isCutting = true;
+    app.renderPieces();
+    const disabled = app.pieceList.querySelector('[data-piece="0"]');
+    check(disabled.disabled, 'export control should be disabled while cutting');
+    exported = null;
+    disabled.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    check(exported === null, 'disabled export dispatched an action');
+    app.state.isCutting = false;
+    app.exportPiece = exportPiece;
+    app.renderPieces();
     if (!app.viewport.reducedMotion.matches) {
       await waitFor(() => app.state.regionSpacing > 0 && app.state.regionSpacing < 5);
     }

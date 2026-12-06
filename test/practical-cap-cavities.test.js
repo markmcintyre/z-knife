@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ResourceLedger } from '../src/geometry/resources.js';
 import { createPracticalCapCollector } from '../src/geometry/practical-cap-collector.js';
+import { triangulateLocalRings } from '../src/geometry/local-seam-caps.js';
 
 const spec = { constructionTolerance: 1e-8, tolerance: 0.05, graph: { points: [[0,0],[4,0]], edges: [{ a: 0, b: 1, knife: true, pathIds: ['cut'] }] } };
 const ring = (collector, vertices) => collector.add(vertices.map((from, i) => ({ sheetId: 0, region: 0, from, to: vertices[(i+1)%vertices.length] })));
@@ -44,4 +45,20 @@ test('rounds shared cavity seam endpoints before triangulating the hole', async 
   assert.equal(collector.stats().roundedSeamEndpoints, 4);
   assert.equal(collector.stats().removedDegenerateCapTriangles, 0);
   collector.dispose();
+});
+
+test('triangulates a small square at large coordinates', () => {
+  const triangulate = origin => triangulateLocalRings({
+    rings: [[[origin,origin],[origin+1,origin],[origin+1,origin+1],[origin,origin+1]]],
+    ledger: new ResourceLedger(), constructionTolerance: 1e-8,
+  });
+  const total = triangles => triangles.reduce((sum, [a,b,c]) => {
+    const twice = (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    assert.ok(twice > 0);
+    return sum + twice / 2;
+  }, 0);
+  const translated = triangulate(2 ** 30);
+  assert.equal(translated.length, 2);
+  assert.equal(total(translated), total(triangulate(0)));
+  assert.equal(total(translated), 1);
 });

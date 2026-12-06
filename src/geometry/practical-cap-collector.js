@@ -10,7 +10,7 @@ const fail = (code, message, details = {}) => { throw new GeometryError(code, me
  * seam direction is the direction of the retained source facet boundary. */
 export function createPracticalCapCollector({ spec, ledger, signal }) {
   if (!spec?.graph?.points || !spec.graph.edges || !ledger || !(spec.constructionTolerance > 0) || !(spec.tolerance > 0)) fail('PARTITION_FAILED', 'Invalid cap collector inputs');
-  const reservation = Symbol('practical-cap-seams'), groups = new Map();
+  const reservation = Symbol('practical-cap-seams'), groups = new Map(), contacts = new Map(), boundaries = new Map();
   let count = 0, state = 'open';
   const counters = { roundedSeamEndpoints: 0, removedCollapsedSeamEdges: 0, removedDegenerateCapTriangles: 0 };
   const canonical = point => {
@@ -26,11 +26,26 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
     if (!Number.isSafeInteger(bytes)) fail('RESOURCE_LIMIT', 'Cap seam capacity exceeds addressable memory');
     ledger.reserve(reservation, bytes);
   };
-  function add(seams) {
+  function add(seams, evidence = {}) {
     check();
-    if (state !== 'open' || !Array.isArray(seams)) fail('PARTITION_FAILED', 'Invalid cap seam collection state');
-    reserve(count + seams.length);
-    count += seams.length;
+    const { contacts: candidates = [], boundaries: sourceEdges = [] } = evidence;
+    if (state !== 'open' || !Array.isArray(seams) || !Array.isArray(candidates) || !Array.isArray(sourceEdges)) fail('PARTITION_FAILED', 'Invalid cap seam collection state');
+    reserve(count + seams.length + candidates.length + sourceEdges.length);
+    count += seams.length + candidates.length + sourceEdges.length;
+    for (const [entries, target] of [[candidates, contacts], [sourceEdges, boundaries]]) for (const entry of entries) {
+      const { region, from, to, facet, sourceEdge } = entry ?? {};
+      if (!Number.isInteger(region) || region < 0 || typeof facet !== 'symbol' || typeof sourceEdge !== 'string' ||
+          !Array.isArray(from) || !Array.isArray(to) || from.length !== 3 || to.length !== 3 ||
+          !from.every(Number.isFinite) || !to.every(Number.isFinite) ||
+          (target === contacts && (!Number.isInteger(entry.sheetId) || !spec.graph.edges[entry.sheetId]))) {
+        fail('PARTITION_FAILED', 'Invalid collapsed seam evidence');
+      }
+      const a = canonical(from), b = canonical(to);
+      if (key(a) === key(b)) continue;
+      const id = `${region}:${sourceEdge}:${key(a)}/${key(b)}`, list = target.get(id);
+      const item = { ...entry, from: a, to: b };
+      if (list) list.push(item); else target.set(id, [item]);
+    }
     for (const seam of seams) {
       const { sheetId, region, from, to } = seam ?? {};
       const edge = spec.graph.edges[sheetId];
@@ -48,6 +63,28 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
   async function finish(writer) {
     check();
     if (state !== 'open' || typeof writer?.writeTriangles !== 'function') fail('PARTITION_FAILED', 'Invalid cap writer or collector state');
+    // A rounded-away retained sliver can leave its sheet constraint on the
+    // source boundary. It is a cap seam only if a different retained facet
+    // actually owns the identical directed output edge.
+    const proven = [];
+    for (const [id, candidates] of contacts) {
+      const matches = boundaries.get(id);
+      if (!matches) continue;
+      if (candidates.length !== 1 || matches.length !== 1 || candidates[0].facet === matches[0].facet) fail('PARTITION_FAILED', 'Ambiguous collapsed seam ownership');
+      proven.push(candidates[0]);
+    }
+    const pending = new Map();
+    const seamKey = (sheet, region, from, to) => `${sheet}:${region}:${key(from)}/${key(to)}`;
+    for (const candidate of proven) {
+      const id = seamKey(candidate.sheetId, candidate.region, candidate.from, candidate.to);
+      if (pending.has(id)) fail('PARTITION_FAILED', 'Ambiguous collapsed seam ownership');
+      pending.set(id, candidate);
+    }
+    if (pending.size) for (const group of groups.values()) for (const edge of group.edges) {
+      pending.delete(seamKey(group.sheetId, group.region, edge.from, edge.to));
+    }
+    const additional = [...pending.values()];
+    if (additional.length) add(additional);
     state = 'finishing';
     // Coincident opposite boundaries in one region may be a real finite slit;
     // they cannot be discarded without proving both sides close independently.
@@ -130,7 +167,9 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
             vertex = id;
           }
         }
-        if (vertex < 0) fail('PARTITION_FAILED', 'Open source seam away from a finite sheet endpoint', sheetDetails(group.sheetId));
+        if (vertex < 0) fail('PARTITION_FAILED', 'Open source seam away from a finite sheet endpoint', {
+          ...sheetDetails(group.sheetId), region: group.region, point: item.xyz, imbalance: item.value,
+        });
         const id = `${group.region}:${vertex}`;
         let junction = junctions.get(id);
         if (!junction) { junction = { vertex, region: group.region, heights: new Set(), edges: new Map() }; junctions.set(id, junction); }
@@ -227,8 +266,15 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
     for (const group of groups.values()) {
       check();
       if (!group.projected.length) continue;
+      // Source boundaries are already serialized vertices. Do not let the
+      // noder's proximity clustering collapse a real short boundary edge.
+      let constructionTolerance = spec.constructionTolerance;
+      if (!group.oblique) for (const edge of group.projected) {
+        const length = Math.hypot(edge.to[0] - edge.from[0], edge.to[1] - edge.from[1]);
+        constructionTolerance = Math.min(constructionTolerance, length / 8);
+      }
       let result;
-      try { result = stitchLocalSeams({ edges: group.projected, ledger, constructionTolerance: spec.constructionTolerance, tolerance: spec.tolerance }); }
+      try { result = stitchLocalSeams({ edges: group.projected, ledger, constructionTolerance, tolerance: spec.tolerance }); }
       catch (error) {
         if (error instanceof GeometryError && error.code === 'PARTITION_FAILED') fail('PARTITION_FAILED', `${error.message} (sheet ${group.sheetId})`, sheetDetails(group.sheetId));
         throw error;
@@ -256,14 +302,12 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
         }
         if (hasWall && !hasCut) fail('PARTITION_FAILED', 'Coplanar wall ring has unresolved cap ownership', sheetDetails(group.sheetId));
       }
-      if (group.oblique) {
-        // Noding must not snap away a distinct source endpoint or subdivide a
-        // source edge: the untouched source facets cannot share such a cap.
-        if (boundary.size !== group.projected.length) fail('PARTITION_FAILED', 'Oblique cap boundary does not match source seam', sheetDetails(group.sheetId));
-        for (const edge of group.projected) {
-          const a = key(edge.from), b = key(edge.to);
-          if (boundary.get(pair(a,b)) !== sign(a,b)) fail('PARTITION_FAILED', 'Oblique cap boundary does not match source seam', sheetDetails(group.sheetId));
-        }
+      // Noding must not snap away or subdivide any source or junction edge:
+      // the already-written neighboring faces cannot share a changed boundary.
+      if (boundary.size !== group.projected.length) fail('PARTITION_FAILED', 'Cap boundary does not match source seam', sheetDetails(group.sheetId));
+      for (const edge of group.projected) {
+        const a = key(edge.from), b = key(edge.to);
+        if (boundary.get(pair(a,b)) !== sign(a,b)) fail('PARTITION_FAILED', 'Cap boundary does not match source seam', sheetDetails(group.sheetId));
       }
       let reverse;
       for (const triangle of triangles) {
@@ -282,8 +326,9 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
       if (output.length) await writer.writeTriangles(group.region, output);
     }
     state = 'finished';
+    return additional;
   }
-  function dispose() { groups.clear(); ledger.release(reservation); state = 'disposed'; }
+  function dispose() { groups.clear(); contacts.clear(); boundaries.clear(); ledger.release(reservation); state = 'disposed'; }
   function stats() { return { ...counters }; }
   return { add, finish, dispose, stats };
 }

@@ -4,6 +4,7 @@ import { createWorkspaceSession } from '../app/workspace-session.js';
 import { formatNumber } from '../app/format.js';
 import { downloadBlob } from '../app/mesh-utils.js';
 import { generatePatternSvg, fitPatternToBed } from '../svg/patterns.js';
+import { resolveSvgPaths } from '../svg/simple-svg.js';
 const MIN_SIDEBAR_WIDTH = 260;
 const MAX_SIDEBAR_WIDTH = 640;
 const MIN_WORKSPACE_WIDTH = 360;
@@ -18,6 +19,8 @@ const PATTERN_SHAPES = [
   { value: 'triangle', label: 'Triangle', drawing: '<path d="M20 5 36 33H4Z"/>' },
   { value: 'right-triangle', label: 'Right triangle', drawing: '<path d="M7 7v26h26Z"/>' },
   { value: 'rhombus', label: 'Rhombus', drawing: '<path d="M12 8h24L24 29H0Z" transform="translate(2 1)"/>' },
+  { value: 'trapezoid', label: 'Trapezoid', drawing: '<path d="M12 8h16l8 24H4Z"/>' },
+  { value: 'brick', label: 'Brick', drawing: '<path d="M4 8h32v24H4Z M4 20h32 M20 8v12 M12 20v12 M28 20v12"/>' },
   { value: 'hexagon', label: 'Hexagon', drawing: '<path d="M12 6h16l8 14-8 14H12L4 20Z"/>' },
   { value: 'svg', label: 'SVG file', drawing: '<path d="M10 4h13l7 7v25H10Z M23 4v7h7 M14 27l4-6 4 4 3-3 3 5 M14 16h.1"/>' },
 ];
@@ -30,9 +33,6 @@ const REGION_ICONS = {
   export: regionIcon('<path d="M12 3v12m-4-4 4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>'),
 };
 
-function patternShapeContent(shape) {
-  return `<span class="shape-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">${shape.drawing}</svg></span><span class="shape-name">${shape.label}</span>`;
-}
 
 async function readPiecePreview(piece, onBatch) {
   const file = piece.file;
@@ -210,26 +210,17 @@ export class ZKnifeApp extends HTMLElement {
         details[open] > summary::after { content: '−'; }
         .details-body { display: grid; gap: 12px; padding: 0 0 16px; }
         .shape-field { display: grid; gap: 6px; }
+        .settings-section { border-top: 1px solid #d9d1df; padding-top: 16px; }
         .shape-label { color: #b6c3cc; font-size: 12px; font-weight: 550; }
-        details.shape-picker { border: 0; }
-        .shape-picker > summary {
-          min-height: 56px; padding: 7px 12px; border: 1px solid #3b4a57; border-radius: 8px;
-          background: #141c24; color: #eef3f6;
-        }
-        .shape-picker > summary:hover { border-color: var(--accent-border); }
-        .shape-picker > summary::after, .shape-picker[open] > summary::after {
-          content: ''; width: 7px; height: 7px; margin: 0 2px 3px auto;
-          border-right: 1.5px solid #a5b3bd; border-bottom: 1.5px solid #a5b3bd; transform: rotate(45deg);
-        }
-        .shape-picker[open] > summary::after { margin-bottom: -3px; transform: rotate(225deg); }
-        .shape-current { display: flex; align-items: center; gap: 10px; }
-        .shape-icon { display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 7px; background: var(--accent-surface); color: var(--accent); }
+        .shape-icon { display: grid; place-items: center; color: currentColor; }
         .shape-icon svg { width: 28px; height: 28px; }
-        .shape-name { text-align: left; }
-        .shape-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 8px; margin-top: 6px; border: 1px solid #3b4a57; border-radius: 9px; background: #141c24; }
-        .shape-choices button { justify-content: flex-start; min-width: 0; padding: 7px; background: #202b35; text-align: left; }
-        .shape-choices button[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-surface); color: #f0e4fa; }
-        .shape-choices button[aria-pressed="true"]::after { content: '✓'; margin-left: auto; color: var(--accent); }
+        .shape-choices { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+        .shape-choices button { position: relative; min-width: 0; min-height: 45px; padding: 6px; }
+        .shape-choices button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-surface); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+        .shape-choices button::after { content: attr(data-label); display: none; position: absolute; z-index: 5; top: calc(100% + 4px); left: 50%; transform: translateX(-50%); padding: 5px 8px; border-radius: 5px; background: #302836; color: #fff; font-size: 12px; white-space: nowrap; pointer-events: none; }
+        .shape-choices button:hover::after, .shape-choices button:focus-visible::after { display: block; }
+        .shape-choices button[data-shape="svg"] { grid-column: span 2; border-style: dashed; }
+        .rotation-control { display: grid; grid-template-columns: minmax(0, 1fr) 86px; gap: 10px; align-items: center; }
         .advanced-section { padding-top: 4px; padding-bottom: 4px; }
         .advanced-group { display: grid; gap: 10px; padding-top: 14px; border-top: 1px solid #303d4a; }
         .advanced-group h3 { margin: 0; color: #c2cfd4; font-size: 12px; font-weight: 650; }
@@ -256,7 +247,7 @@ export class ZKnifeApp extends HTMLElement {
         .results-panel label { color: #443c4c; }
         .results-panel .input-note, .results-panel .hint { color: #625969; }
         .results-panel input[type="range"] { accent-color: #8a5eb2; }
-        .results-panel .color-regions { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; cursor: pointer; }
+        .color-regions { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; cursor: pointer; }
         .color-regions input { appearance: none; flex: none; width: 36px; height: 20px; margin: 0; border: 1px solid #a99bb2; border-radius: 999px; background: #d9d1df; cursor: pointer; }
         .color-regions input::before { content: ''; display: block; width: 14px; height: 14px; margin: 2px; border-radius: 50%; background: #fff; transition: transform 150ms; }
         .color-regions input:checked { border-color: #8a5eb2; background: #8a5eb2; }
@@ -302,22 +293,19 @@ export class ZKnifeApp extends HTMLElement {
         aside .quiet { border-color: transparent; background: transparent; color: #674288; }
         aside .quiet:hover:not(:disabled) { background: #eee5f5; }
         aside .file-card { gap: 8px; padding: 10px; background: #fff; border-color: #ddd6e3; }
-        aside .file-icon, aside .shape-icon { background: #eee4f6; color: #76509a; }
+        aside .file-icon { background: #eee4f6; color: #76509a; }
         aside .file-copy strong { color: #302837; font-size: 14px; }
         aside .file-copy span { margin-top: 3px; color: #625969; font-size: 13px; line-height: 1.3; white-space: normal; }
         aside .file-picker { min-height: 38px; background: #f5effa; color: #4a315d; }
         aside input[type="number"], aside select, aside textarea {
           min-height: 42px; border-color: #cfc5d6; background: #fff; color: #292431; font-size: 16px;
         }
+        aside input[type="number"]:disabled { background: #eeeaf0; color: #817788; }
         aside input::placeholder, aside textarea::placeholder { color: #766d7d; }
         aside summary { color: #3f3747; font-size: 15px; }
         aside summary::after { color: #725d80; }
-        aside .shape-picker > summary { border-color: #cfc5d6; background: #fff; color: #302836; font-size: 15px; }
-        aside .shape-picker > summary::after { border-color: #76627f; }
-        aside .shape-choices { background: #f4eff7; border-color: #d9d0df; }
-        aside .shape-choices button { background: #fff; color: #302836; font-size: 13px; }
-        aside .shape-choices button[aria-pressed="true"] { border-color: #9872b7; background: #eadff4; color: #382446; }
-        aside .shape-choices button[aria-pressed="true"]::after { color: #70468f; }
+        aside .shape-choices button { background: #fff; color: #55455f; }
+        aside .shape-choices button[aria-pressed="true"] { border-color: #9872b7; background: #eadff4; color: #70468f; box-shadow: inset 0 0 0 1px #9872b7; }
         aside .advanced-group { border-color: #ddd6e3; }
         aside .advanced-group h3 { color: #443b4b; font-size: 14px; }
         aside .sidebar-scroll { scrollbar-color: #ac98b8 transparent; }
@@ -330,11 +318,6 @@ export class ZKnifeApp extends HTMLElement {
         @container sidebar (max-width: 330px) {
           .file-card { display: grid; grid-template-columns: 38px minmax(0, 1fr); }
           .file-picker { grid-column: 1 / -1; }
-          .shape-choices .shape-icon { width: 24px; height: 30px; }
-          .shape-choices .shape-icon svg { width: 21px; height: 21px; }
-          .shape-choices button { position: relative; flex-direction: column; gap: 3px; padding: 6px 4px; text-align: center; }
-          .shape-choices .shape-name { width: 100%; min-width: 0; text-align: center; }
-          .shape-choices button[aria-pressed="true"]::after { position: absolute; top: 2px; right: 5px; }
         }
         [hidden] { display: none !important; }
         @media (max-width: 760px) {
@@ -374,7 +357,7 @@ export class ZKnifeApp extends HTMLElement {
           <label class="stack" for="regionSpacing"><span class="spacing-heading"><span>Region spacing</span><output id="regionSpacingValue" for="regionSpacing">0%</output></span>
             <input id="regionSpacing" type="range" min="0" max="100" step="1" value="0" disabled />
           </label>
-          <label class="color-regions" for="colorRegions"><span>Color regions</span><input id="colorRegions" type="checkbox" disabled /></label>
+          <label class="color-regions" for="colorRegions"><span>Color regions</span><input id="colorRegions" type="checkbox" role="switch" disabled /></label>
           <ul id="pieces" class="pieces" aria-label="Cut regions"></ul>
         </section>
         <aside id="sidebar" aria-label="Cut setup">
@@ -389,14 +372,14 @@ export class ZKnifeApp extends HTMLElement {
                 <div class="file-card">
                   <span class="file-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m12 3 7.5 4.2v9.6L12 21l-7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.5"/><path d="m4.5 7.2 7.5 4.3 7.5-4.3M12 11.5V21" stroke="currentColor" stroke-width="1.5"/></svg></span>
                   <span class="file-copy"><strong id="modelFileName">No model selected</strong><span id="modelFileHint">STL or OBJ file · units in mm</span></span>
-                  <label class="file-picker">Choose model<input id="stl" type="file" accept=".stl,.obj,model/stl,model/obj" aria-label="Choose STL or OBJ file" /></label>
+                  <label class="file-picker"><span id="modelPickerText">Choose model</span><input id="stl" type="file" accept=".stl,.obj,model/stl,model/obj" aria-label="Choose STL or OBJ file" /></label>
                 </div>
                 <div id="modelSizeControls" class="stack" hidden>
                   <div class="grid-2">
                     <label class="stack">Width · X (mm)<input id="modelWidth" type="number" min="0" step="any" disabled /></label>
                     <label class="stack">Height · Y (mm)<input id="modelHeight" type="number" min="0" step="any" disabled /></label>
                   </div>
-                  <label><input id="modelAspectLock" type="checkbox" checked disabled /> Lock aspect ratio</label>
+                  <label class="color-regions"><span>Lock aspect ratio</span><input id="modelAspectLock" type="checkbox" role="switch" checked disabled /></label>
                 </div>
               </div>
             </section>
@@ -406,45 +389,49 @@ export class ZKnifeApp extends HTMLElement {
               <div class="stack">
                 <div class="shape-field">
                   <span id="shapeLabel" class="shape-label">Shape</span>
-                  <details id="patternShape" class="shape-picker">
-                    <summary aria-labelledby="shapeLabel shapeCurrent"><span id="shapeCurrent" class="shape-current">${patternShapeContent(PATTERN_SHAPES[0])}</span></summary>
-                    <div class="shape-choices" role="group" aria-label="Choose a shape">
-                      ${PATTERN_SHAPES.map((shape) => `<button type="button" data-shape="${shape.value}" aria-pressed="${shape.value === 'square'}">${patternShapeContent(shape)}</button>`).join('')}
-                    </div>
-                  </details>
+                  <div id="patternShape" class="shape-choices" role="group" aria-labelledby="shapeLabel">
+                    ${PATTERN_SHAPES.map((shape) => `<button type="button" data-shape="${shape.value}" data-label="${shape.label}" aria-label="${shape.label}" aria-pressed="${shape.value === 'square'}"><span class="shape-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">${shape.drawing}</svg></span>${shape.value === 'svg' ? '<span>SVG</span>' : ''}</button>`).join('')}
+                  </div>
                 </div>
                 <div id="generatedOptions" class="stack">
-                  <div class="grid-2">
-                    <label class="stack">Bed width · X (mm)<input id="bedWidth" type="number" min="0" step="any" value="180" /></label>
-                    <label class="stack">Bed depth · Y (mm)<input id="bedDepth" type="number" min="0" step="any" value="180" /></label>
+                  <div class="shape-field">
+                    <label for="patternRotation" class="shape-label">Rotation (degrees)</label>
+                    <div class="rotation-control">
+                      <input id="patternRotationRange" type="range" min="0" max="360" step="1" value="0" aria-label="Pattern rotation" />
+                      <input id="patternRotation" type="number" step="any" value="0" />
+                    </div>
                   </div>
-                  <label class="stack">Rotation (degrees)<input id="patternRotation" type="number" step="any" value="0" /></label>
                 </div>
                 <div id="svgOptions" class="stack" hidden>
-                  <label class="file-picker">Choose SVG<input id="svg" type="file" accept=".svg,image/svg+xml" aria-label="Choose SVG file" /></label>
+                  <input id="svg" type="file" accept=".svg,image/svg+xml" aria-label="Choose SVG file" hidden />
                   <p id="svgFileName" class="hint">No SVG selected</p>
                 </div>
-                <label class="stack">Cut width (mm)<input id="clearance" type="number" step="0.05" min="0" value="0.1" /></label>
-                <p class="hint">Cut width removes material around the cut. Use 0 to keep all material.</p>
-              </div>
-            </section>
-
-
-            <section id="advancedSection" class="section advanced-section" aria-label="Advanced options" hidden>
-              <details>
-                <summary>Advanced settings</summary>
-                <div class="details-body">
-                  <section class="advanced-group" aria-labelledby="positionTitle">
-                    <h3 id="positionTitle">Position &amp; scale</h3>
-                    <div class="grid-3">
-                      <label class="stack">X offset<input id="svgOffsetX" type="number" step="1" value="0" /></label>
-                      <label class="stack">Y offset<input id="svgOffsetY" type="number" step="1" value="0" /></label>
-                      <label class="stack">Scale<input id="svgScale" type="number" step="0.05" min="0.01" value="1" /></label>
+                <section id="advancedSection" class="stack settings-section" aria-label="Pattern position" hidden>
+                  <span class="shape-label">Pattern position</span>
+                  <div class="grid-2">
+                    <label class="stack">X offset<input id="svgOffsetX" type="number" step="1" value="0" /></label>
+                    <label class="stack">Y offset<input id="svgOffsetY" type="number" step="1" value="0" /></label>
+                  </div>
+                </section>
+                <section class="stack settings-section" aria-labelledby="slicingSettingsTitle">
+                  <h3 id="slicingSettingsTitle">Slicing Settings</h3>
+                  <div id="bedFitOptions" class="stack">
+                    <label class="color-regions"><span>Fit segments to bed size</span><input id="fitToBed" type="checkbox" role="switch" checked /></label>
+                    <div class="grid-2">
+                      <label class="stack">Bed width · X (mm)<input id="bedWidth" type="number" min="0" step="any" value="180" /></label>
+                      <label class="stack">Bed depth · Y (mm)<input id="bedDepth" type="number" min="0" step="any" value="180" /></label>
                     </div>
-                    <div class="row"><button id="applySvgTransform">Apply position</button><button id="resetSvgTransform" class="quiet">Reset</button></div>
-                  </section>
-                </div>
-              </details>
+                  </div>
+                  <label class="stack">Pattern scale<input id="svgScale" type="number" step="0.05" min="0.01" value="1" /></label>
+                  <div class="shape-field">
+                    <label for="clearance" class="shape-label">Cut width (mm) <span title="Material removed along the cut. Use 0 to keep all material." aria-label="Material removed along the cut. Use 0 to keep all material.">ⓘ</span></label>
+                    <div class="rotation-control">
+                      <input id="clearanceRange" type="range" min="0" max="5" step="0.05" value="0.1" aria-label="Cut width" />
+                      <input id="clearance" type="number" step="0.05" min="0" value="0.1" />
+                    </div>
+                  </div>
+                </section>
+              </div>
             </section>
           </div>
           <footer class="action-bar">
@@ -530,6 +517,23 @@ export class ZKnifeApp extends HTMLElement {
     this.sidebarResizeObserver.observe(this.sidebar);
     this.status = this.shadowRoot.querySelector('#status');
     this.pieceList = this.shadowRoot.querySelector('#pieces');
+    this.handlePieceListClick = this.handlePieceListClick ?? ((event) => {
+      const button = event.target.closest('button');
+      if (!button || !this.pieceList.contains(button) || button.disabled) return;
+      if ('pieceSelect' in button.dataset) {
+        const index = Number(button.dataset.pieceSelect);
+        this.selectPiece(this.state.selectedPieceIndex === index ? null : index);
+      } else if ('pieceToggle' in button.dataset) {
+        event.stopPropagation();
+        this.togglePieceVisibility(Number(button.dataset.pieceToggle));
+      } else if ('pieceIsolate' in button.dataset) {
+        this.isolatePiece(Number(button.dataset.pieceIsolate));
+      } else if ('piece' in button.dataset) {
+        event.stopPropagation();
+        this.exportPiece(Number(button.dataset.piece));
+      }
+    });
+    this.pieceList.addEventListener('click', this.handlePieceListClick);
     this.piecesSection = this.shadowRoot.querySelector('#piecesSection');
     this.resultsResizeObserver = new ResizeObserver(() => {
       const panel = this.piecesSection.getBoundingClientRect();
@@ -568,10 +572,18 @@ export class ZKnifeApp extends HTMLElement {
     this.svgOffsetXInput = this.shadowRoot.querySelector('#svgOffsetX');
     this.svgOffsetYInput = this.shadowRoot.querySelector('#svgOffsetY');
     this.svgScaleInput = this.shadowRoot.querySelector('#svgScale');
+    this.fitToBedInput = this.shadowRoot.querySelector('#fitToBed');
+    this.svgScaleInput.disabled = true;
+    this.viewport.allowPatternScale = false;
+    this.fitToBedInput.addEventListener('change', () => {
+      const fit = this.fitToBedInput.checked;
+      this.svgScaleInput.disabled = fit;
+      this.viewport.allowPatternScale = !fit;
+      this.applySvgTransform({ ...this.state.svgTransform, scale: fit ? 1 : this.state.svgTransform.scale });
+    });
     this.clearanceInput = this.shadowRoot.querySelector('#clearance');
+    this.clearanceRange = this.shadowRoot.querySelector('#clearanceRange');
     this.patternShapePicker = this.shadowRoot.querySelector('#patternShape');
-    this.patternShapeSummary = this.patternShapePicker.querySelector('summary');
-    this.patternShapeCurrent = this.shadowRoot.querySelector('#shapeCurrent');
     this.svgInput = this.shadowRoot.querySelector('#svg');
     this.bedWidthInput = this.shadowRoot.querySelector('#bedWidth');
     this.bedDepthInput = this.shadowRoot.querySelector('#bedDepth');
@@ -598,29 +610,39 @@ export class ZKnifeApp extends HTMLElement {
       const button = event.target.closest('button[data-shape]');
       if (!button) return;
       const shape = PATTERN_SHAPES.find((item) => item.value === button.dataset.shape);
-      this.patternShapePicker.open = false;
-      this.patternShapeSummary.focus();
-      if (shape.value === this.state.patternShape) return;
-      this.state.patternShape = shape.value;
-      this.patternShapeCurrent.innerHTML = patternShapeContent(shape);
-      for (const choice of this.patternShapePicker.querySelectorAll('button[data-shape]')) {
-        choice.setAttribute('aria-pressed', String(choice.dataset.shape === shape.value));
+      if (shape.value !== this.state.patternShape) {
+        this.state.patternShape = shape.value;
+        for (const choice of this.patternShapePicker.querySelectorAll('button[data-shape]')) {
+          choice.setAttribute('aria-pressed', String(choice.dataset.shape === shape.value));
+        }
+        this.changePattern();
       }
-      this.changePattern();
-    });
-    this.patternShapePicker.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && this.patternShapePicker.open) {
-        event.preventDefault();
-        this.patternShapePicker.open = false;
-        this.patternShapeSummary.focus();
-      }
+      if (shape.value === 'svg') this.svgInput.click();
     });
     this.patternRotationInput = this.shadowRoot.querySelector('#patternRotation');
+    this.patternRotationRange = this.shadowRoot.querySelector('#patternRotationRange');
+    const syncRotation = () => {
+      const value = Number(this.patternRotationInput.value);
+      if (!this.patternRotationInput.value.trim() || !Number.isFinite(value)) return;
+      const angle = ((value % 360) + 360) % 360;
+      this.patternRotationRange.value = String(angle);
+    };
+    this.patternRotationRange.addEventListener('input', () => {
+      this.patternRotationInput.value = this.patternRotationRange.value;
+      this.applySvgTransform(this.state.svgTransform, { dragging: true });
+    });
+    this.patternRotationRange.addEventListener('change', () => this.applySvgTransform(this.state.svgTransform));
     this.patternRotationInput.addEventListener('input', () => {
+      syncRotation();
       this.invalidateInputs();
       this.setStatus('Finish editing the pattern rotation.');
     });
     this.patternRotationInput.addEventListener('change', () => this.generatePattern());
+    this.viewport.addEventListener('patternrotationchange', (event) => {
+      this.patternRotationInput.value = String(event.detail.rotation);
+      syncRotation();
+      this.applySvgTransform(event.detail.transform, { dragging: event.detail.dragging });
+    });
     this.cutButton = this.shadowRoot.querySelector('#cut');
     this.patternSection = this.shadowRoot.querySelector('#patternSection');
     this.advancedSection = this.shadowRoot.querySelector('#advancedSection');
@@ -637,12 +659,18 @@ export class ZKnifeApp extends HTMLElement {
       this.loadModelFile(file);
     });
     this.svgInput.addEventListener('change', (event) => this.loadSvgFile(event.target.files?.[0]));
-    this.shadowRoot.querySelector('#applySvgTransform').addEventListener('click', () => this.applySvgTransformFromControls());
-    this.shadowRoot.querySelector('#resetSvgTransform').addEventListener('click', () => this.resetSvgTransform());
     for (const input of [this.svgOffsetXInput, this.svgOffsetYInput, this.svgScaleInput]) {
       input.addEventListener('change', () => this.applySvgTransformFromControls());
     }
-    this.clearanceInput.addEventListener('input', () => this.applyClearance());
+    this.clearanceRange.addEventListener('input', () => {
+      this.clearanceInput.value = this.clearanceRange.value;
+      this.applyClearance();
+    });
+    this.clearanceInput.addEventListener('input', () => {
+      const value = Number(this.clearanceInput.value);
+      if (this.clearanceInput.value.trim() && Number.isFinite(value)) this.clearanceRange.value = String(Math.max(0, Math.min(5, value)));
+      this.applyClearance();
+    });
     this.cutButton.addEventListener('click', () => this.cut());
     this.viewSourceButton.addEventListener('click', () => {
       if (!this.state.showingSource) this.showSourceMesh();
@@ -667,12 +695,13 @@ export class ZKnifeApp extends HTMLElement {
     this.colorRegionsInput.addEventListener('change', () => {
       this.viewport.setPieceColors(this.colorRegionsInput.checked);
     });
-    this.viewport.addEventListener('svgtransformchange', (event) => this.applySvgTransform(event.detail.transform, { dragging: true }));
+    this.viewport.addEventListener('svgtransformchange', (event) => this.applySvgTransform(event.detail.transform, { dragging: event.detail.dragging }));
     this.viewport.addEventListener('pieceselect', (event) => this.selectPiece(event.detail.index));
     this.syncSvgTransformControls();
   }
 
   disconnectedCallback() {
+    this.pieceList?.removeEventListener('click', this.handlePieceListClick);
     window.removeEventListener('pagehide', this.handlePageHide);
     this.resultsResizeObserver?.disconnect();
     this.sidebarResizeObserver?.disconnect();
@@ -946,7 +975,14 @@ export class ZKnifeApp extends HTMLElement {
       if (dragging) {
         this.preparationFrame = requestAnimationFrame(() => {
           this.preparationFrame = null;
-          this.prepare();
+          try {
+            const svgText = this.patternSvgForTransform();
+            const { paths } = resolveSvgPaths(svgText, { modelBounds: this.state.bounds, svgTransform: this.state.svgTransform, tolerance: 0.05 });
+            this.viewport.setTransformPreview(paths, this.state.svgTransform);
+            this.setStatus('Previewing cut lines; cut width updates on release.');
+          } catch (error) {
+            this.reportError(error);
+          }
         });
       } else this.prepare();
     } catch (error) {
@@ -964,28 +1000,30 @@ export class ZKnifeApp extends HTMLElement {
     }
   }
 
-  resetSvgTransform() {
-    this.applySvgTransform(this.defaultSvgTransform());
-  }
 
 
   editModelSize(input) {
     if (!this.state.sourceBounds) return;
     this.state.modelSizeDirty = true;
+    this.modelSizeEditedInput = input;
     this.invalidateInputs();
     const value = Number(input.value);
     const ratio = this.state.modelAspectRatio;
     if (this.modelAspectLock.checked && input.value.trim() && Number.isFinite(value) && value > 0
       && Number.isFinite(ratio) && ratio > 0) {
       const other = input === this.modelWidthInput ? this.modelHeightInput : this.modelWidthInput;
-      other.value = String(input === this.modelWidthInput ? value / ratio : value * ratio);
+      other.value = (input === this.modelWidthInput ? value / ratio : value * ratio).toFixed(2);
     }
     this.setStatus('Enter positive model dimensions, then finish editing to apply them.');
   }
 
   applyModelSize() {
     if (!this.state.modelSizeDirty || !this.state.sourceBounds) return;
-    const width = Number(this.modelWidthInput.value), height = Number(this.modelHeightInput.value);
+    let width = Number(this.modelWidthInput.value), height = Number(this.modelHeightInput.value);
+    if (this.modelAspectLock.checked && Number.isFinite(this.state.modelAspectRatio) && this.state.modelAspectRatio > 0) {
+      if (this.modelSizeEditedInput === this.modelWidthInput) height = width / this.state.modelAspectRatio;
+      else if (this.modelSizeEditedInput === this.modelHeightInput) width = height * this.state.modelAspectRatio;
+    }
     const source = this.state.sourceBounds;
     const sourceWidth = source.max[0] - source.min[0], sourceHeight = source.max[1] - source.min[1];
     const scaleX = width / sourceWidth, scaleY = height / sourceHeight;
@@ -1009,6 +1047,8 @@ export class ZKnifeApp extends HTMLElement {
     this.state.modelTransform = transform;
     this.state.bounds = bounds;
     this.state.modelSizeDirty = false;
+    this.modelWidthInput.value = width.toFixed(2);
+    this.modelHeightInput.value = height.toFixed(2);
     this.state.modelAspectRatio = width / height;
     this.displaySource({ frame: true });
     if (this.state.patternShape === 'svg') this.prepare();
@@ -1107,8 +1147,8 @@ export class ZKnifeApp extends HTMLElement {
     const width = metadata.bounds.max[0] - metadata.bounds.min[0];
     const height = metadata.bounds.max[1] - metadata.bounds.min[1];
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) this.state.modelSizeDirty = true;
-    this.modelWidthInput.value = String(width);
-    this.modelHeightInput.value = String(height);
+    this.modelWidthInput.value = width.toFixed(2);
+    this.modelHeightInput.value = height.toFixed(2);
     this.state.modelAspectRatio = width / height;
     this.modelAspectLock.checked = true;
     this.modelWidthInput.disabled = this.modelHeightInput.disabled = this.modelAspectLock.disabled = false;
@@ -1124,6 +1164,9 @@ export class ZKnifeApp extends HTMLElement {
     const custom = this.state.patternShape === 'svg';
     this.generatedOptions.hidden = custom;
     this.svgOptions.hidden = !custom;
+    this.shadowRoot.querySelector('#bedFitOptions').hidden = custom;
+    this.svgScaleInput.disabled = !custom && this.fitToBedInput.checked;
+    this.viewport.allowPatternScale = custom || !this.fitToBedInput.checked;
     this.invalidateInputs({ replacement: true });
     this.state.svgText = '';
     this.svgInput.value = '';
@@ -1152,15 +1195,14 @@ export class ZKnifeApp extends HTMLElement {
       const rotationText = this.patternRotationInput.value.trim();
       const bedWidth = Number(widthText), bedDepth = Number(depthText), rotation = Number(rotationText);
       if (!rotationText || !Number.isFinite(rotation)) throw new Error('Rotation must be finite.');
-      const fit = fitPatternToBed({ pattern: this.state.patternShape, bedWidth, bedDepth, rotation });
+      const fit = fitPatternToBed({ pattern: this.state.patternShape, bedWidth, bedDepth });
       const text = generatePatternSvg({
         bounds: this.state.bounds,
         pattern: this.state.patternShape,
         ...fit,
         rotation,
+        svgTransform: this.state.svgTransform,
       });
-      this.state.svgTransform = this.defaultSvgTransform();
-      this.syncSvgTransformControls();
       this.applySvgText(text);
     } catch (error) {
       this.invalidateInputs();
@@ -1176,6 +1218,18 @@ export class ZKnifeApp extends HTMLElement {
     this.invalidateInputs({ replacement: true });
     this.state.svgText = text;
     this.prepare();
+  }
+
+  patternSvgForTransform() {
+    if (this.state.patternShape === 'svg') return this.state.svgText;
+    const rotation = Number(this.patternRotationInput.value);
+    return generatePatternSvg({
+      bounds: this.state.bounds,
+      pattern: this.state.patternShape,
+      ...fitPatternToBed({ pattern: this.state.patternShape, bedWidth: Number(this.bedWidthInput.value), bedDepth: Number(this.bedDepthInput.value) }),
+      rotation,
+      svgTransform: this.state.svgTransform,
+    });
   }
 
   async prepare() {
@@ -1202,11 +1256,13 @@ export class ZKnifeApp extends HTMLElement {
     this.setStatus('Preparing canonical SVG knife network…');
     this.updateActions();
     try {
+      const svgText = this.patternSvgForTransform();
+      this.viewport.patternRotation = this.state.patternShape === 'svg' ? null : Number(this.patternRotationInput.value);
       const promise = this.geometryClient.prepare({
         revision: request.revision,
         modelId: request.modelId,
         bounds: this.state.bounds,
-        svgText: this.state.svgText,
+        svgText,
         svgTransform: { ...this.state.svgTransform },
         tolerance: 0.05,
         clearance: this.state.clearance,
@@ -1242,6 +1298,7 @@ export class ZKnifeApp extends HTMLElement {
     this.renderPieces();
     this.updateActions();
     this.setProgress('Starting cutting worker…');
+    let visualAllowed = true;
     try {
       if (!this.workspaceSessionPromise) {
         this.workspaceSessionPromise = createWorkspaceSession().catch(error => {
@@ -1254,9 +1311,6 @@ export class ZKnifeApp extends HTMLElement {
       this.workspaceSession = session;
       const operation = session.begin();
       this.activeOperationId = operation.operationId;
-      if (this.viewport.pieceMeshes.length || !this.viewport.meshGroup.children.length) this.displaySource();
-      this.viewport.setPreparedCut(spec);
-      this.viewport.startCutAnimation(spec);
       const stages = {
         initializing: 'Starting worker…',
         'initializing-storage': 'Preparing storage…',
@@ -1268,7 +1322,7 @@ export class ZKnifeApp extends HTMLElement {
         publishing: 'Publishing regions…',
       };
       let traceProgress = 0;
-      const result = await this.geometryClient.cut({
+      const workerResult = this.geometryClient.cut({
         file: this.state.sourceFile,
         modelTransform: this.state.modelTransform,
         spec,
@@ -1287,7 +1341,24 @@ export class ZKnifeApp extends HTMLElement {
           }
         },
       });
+      // Two frames give the progress update a paint before visual setup begins.
+      // Dispatch the worker first so projection setup cannot delay cutting.
+      const visualStart = (async () => {
+        if (!document.hidden) {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        }
+        if (!visualAllowed || !this.isCurrent(request)) return false;
+        if (this.viewport.pieceMeshes.length || !this.viewport.meshGroup.children.length) this.displaySource();
+        this.viewport.setPreparedCut(spec);
+        const started = this.viewport.startCutAnimation(spec);
+        if (traceProgress > 0) this.viewport.setCutAnimationProgress(traceProgress);
+        const ready = await started;
+        if (!ready && visualAllowed && this.isCurrent(request)) throw new Error('Cut animation was cancelled before it started.');
+        return ready;
+      })();
+      const [result, started] = await Promise.all([workerResult, visualStart]);
       if (!this.isCurrent(request)) return;
+      if (!started) throw new Error('Cut animation was cancelled before it started.');
       if (result.revision !== request.revision || result.modelId !== request.modelId) throw new Error('Cut result identity does not match the applied inputs.');
       if (result.pieces.length && (!result.cut.exportable || result.cut.validation?.localSeams !== 'passed')) throw new Error('Worker did not complete local seam checks.');
       await this.viewport.finishCutAnimation();
@@ -1330,6 +1401,8 @@ export class ZKnifeApp extends HTMLElement {
       this.setStatus(`${outcome}${pathText}${warnings}`, result.warnings.length ? 'warning' : 'ok');
     } catch (error) {
       if (!this.isCurrent(request)) return;
+      visualAllowed = false;
+      this.geometryClient.cancel();
       this.viewport.cancelCutAnimation();
       if (this.activeOperationId && this.workspaceSession) {
         const operationId = this.activeOperationId;
@@ -1343,6 +1416,7 @@ export class ZKnifeApp extends HTMLElement {
       this.renderPieces();
       this.reportError(error);
     } finally {
+      visualAllowed = false;
       if (this.isCurrent(request)) {
         this.progress.hidden = true;
         this.cutProgress.hidden = true;
@@ -1462,8 +1536,9 @@ export class ZKnifeApp extends HTMLElement {
   renderMeta() {
     const metadata = this.state.sourceMetadata;
     this.modelFileName.textContent = metadata ? this.state.sourceFile.name : 'No model selected';
+    this.shadowRoot.querySelector('#modelPickerText').textContent = metadata ? 'Replace' : 'Choose model';
     this.modelFileHint.textContent = metadata
-      ? `${formatNumber(metadata.triangles)} triangles · mm${metadata.previewReduced ? ` · Display reduced to ${formatNumber(metadata.previewTriangles)} triangles; cutting uses the full model` : ''}`
+      ? `${formatNumber(metadata.triangles)} triangles · mm`
       : 'STL or OBJ file · units in mm';
   }
 
@@ -1490,31 +1565,6 @@ export class ZKnifeApp extends HTMLElement {
         </li>
       `;
     }).join('');
-
-    for (const button of this.pieceList.querySelectorAll('button[data-piece-select]')) {
-      button.addEventListener('click', () => {
-        const index = Number(button.dataset.pieceSelect);
-        this.selectPiece(this.state.selectedPieceIndex === index ? null : index);
-      });
-    }
-
-    for (const button of this.pieceList.querySelectorAll('button[data-piece-toggle]')) {
-      button.addEventListener('click', (event) => {
-        event.stopPropagation();
-        this.togglePieceVisibility(Number(button.dataset.pieceToggle));
-      });
-    }
-
-    for (const button of this.pieceList.querySelectorAll('button[data-piece-isolate]')) {
-      button.addEventListener('click', () => this.isolatePiece(Number(button.dataset.pieceIsolate)));
-    }
-
-    for (const button of this.pieceList.querySelectorAll('button[data-piece]')) {
-      button.addEventListener('click', (event) => {
-        event.stopPropagation();
-        this.exportPiece(Number(button.dataset.piece));
-      });
-    }
   }
 
   syncViewportPieceState() {

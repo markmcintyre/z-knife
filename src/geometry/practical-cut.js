@@ -80,7 +80,7 @@ export async function runDirectCut({ file, spec, modelTransform, resourceBudget,
       }
       const routes = new Int32Array(count);
       for(let i=0;i<count;i++){const label=labels[i];if(label===-2){routes[i]=-1;removedTriangles++}else routes[i]=label===-3?-1:label;}
-      const splitStart=profiler?performance.now():0, fragments=[], batchSeams=[];let batchAffected=0;
+      const splitStart=profiler?performance.now():0, fragments=[], batchSeams=[], batchContacts=[], batchBoundaries=[];let batchAffected=0;
       for(let i=0;i<count;i++) if(labels[i]===-1 || labels[i]===-3) {
         check(); candidateTriangles++;
         const p=positions.subarray(i*9,i*9+9);
@@ -100,10 +100,12 @@ export async function runDirectCut({ file, spec, modelTransform, resourceBudget,
           if(result.unchangedRegion === -1) removedTriangles++;
         }
         fragments.push(...result.fragments);batchSeams.push(...result.seams);batchAffected++;splitTriangles++;seamEdges+=result.seams.length;
+        if(result.contacts)batchContacts.push(...result.contacts);
+        if(result.boundaries)batchBoundaries.push(...result.boundaries);
         for(const seam of result.seams) for(const id of spec.graph.edges[seam.sheetId].pathIds ?? []) touchedPaths.add(id);
       }
       if(profiler&&batchAffected){profiler.add('splitting-facets','cpuMs',performance.now()-splitStart);profiler.add('splitting-facets','triangleVisits',batchAffected)}
-      if(batchSeams.length)caps.add(batchSeams);
+      if(batchSeams.length||batchContacts.length||batchBoundaries.length)caps.add(batchSeams,{contacts:batchContacts,boundaries:batchBoundaries});
       await writer.writeBatch({positions,records,regions:routes});
       for(const fragment of fragments) await writer.writeTriangles(fragment.region,fragment.positions);
       sourceVisits+=count;
@@ -134,7 +136,9 @@ export async function runDirectCut({ file, spec, modelTransform, resourceBudget,
       if (pending) await processBatch(pending);
     });
     if (!spec.bounds.min.every((v,i)=>v===sourceBounds.min[i]) || !spec.bounds.max.every((v,i)=>v===sourceBounds.max[i])) fail('PARTITION_FAILED','Prepared bounds do not match the source mesh');
-    await phase('constructing-caps',()=>caps.finish(writer));
+    const provenSeams=await phase('constructing-caps',()=>caps.finish(writer));
+    seamEdges+=provenSeams.length;
+    for(const seam of provenSeams)for(const id of spec.graph.edges[seam.sheetId].pathIds??[])touchedPaths.add(id);
     const outputs=await phase('serializing',()=>writer.finish()); finishedWriter=true;
     const sourceVolume = diagnostics ? sourceVolume6 / 6 : null;
     const diagnosticsResult = diagnostics ? await phase('exhaustive-diagnostics',()=>diagnosePracticalOutputs({outputs,workspace,ledger,signal,onProgress:event=>progress({...event,stage:event.stage ?? 'exhaustive-diagnostics'}),spec,index,sourceVolume})) : null;

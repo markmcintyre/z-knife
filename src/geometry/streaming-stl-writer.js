@@ -4,6 +4,18 @@ import { ResourceLedger } from './resources.js';
 const RECORD = 50, HEADER = 84, BUFFER = RECORD * 4096, MAX_CACHES = 16;
 const fail = (code, message) => { throw new GeometryError(code, message, { stage: 'streaming-stl-writer' }); };
 
+function scaledNormal(positions, offset, quantize = false) {
+  const value = i => quantize ? Math.fround(positions[offset + i]) : positions[offset + i];
+  const ax = value(0), ay = value(1), az = value(2);
+  const ux = value(3) - ax, uy = value(4) - ay, uz = value(5) - az;
+  const vx = value(6) - ax, vy = value(7) - ay, vz = value(8) - az;
+  const scale = Math.max(Math.abs(ux), Math.abs(uy), Math.abs(uz), Math.abs(vx), Math.abs(vy), Math.abs(vz));
+  if (!scale || !Number.isFinite(scale)) return [0, 0, 0];
+  return [(uy / scale) * (vz / scale) - (uz / scale) * (vy / scale),
+    (uz / scale) * (vx / scale) - (ux / scale) * (vz / scale),
+    (ux / scale) * (vy / scale) - (uy / scale) * (vx / scale)];
+}
+
 /** Operation-private, bounded-buffer binary STL output. dispose() removes its files,
  * including finished files; keep the writer alive until publication has completed. */
 export function createStreamingStlWriter({ workspace, ledger = new ResourceLedger(), signal, collectBounds = false }) {
@@ -52,18 +64,15 @@ export function createStreamingStlWriter({ workspace, ledger = new ResourceLedge
       out.setUint16(at + 48, 0, true);
     }
     if (!records || !Number.isFinite(sourceView.getFloat32(recordOffset, true)) || !Number.isFinite(sourceView.getFloat32(recordOffset + 4, true)) || !Number.isFinite(sourceView.getFloat32(recordOffset + 8, true))) {
-      const ax = positions[offset], ay = positions[offset + 1], az = positions[offset + 2];
-      const ux = positions[offset + 3] - ax, uy = positions[offset + 4] - ay, uz = positions[offset + 5] - az;
-      const vx = positions[offset + 6] - ax, vy = positions[offset + 7] - ay, vz = positions[offset + 8] - az;
-      const scale = Math.max(Math.abs(ux), Math.abs(uy), Math.abs(uz), Math.abs(vx), Math.abs(vy), Math.abs(vz));
-      let nx = 0, ny = 0, nz = 0;
-      if (scale && Number.isFinite(scale)) {
-        nx = (uy / scale) * (vz / scale) - (uz / scale) * (vy / scale);
-        ny = (uz / scale) * (vx / scale) - (ux / scale) * (vz / scale);
-        nz = (ux / scale) * (vy / scale) - (uy / scale) * (vx / scale);
-        const length = Math.hypot(nx, ny, nz) || 1;
-        nx /= length; ny /= length; nz /= length;
+      const original = scaledNormal(positions, offset);
+      const n = records ? original : scaledNormal(positions, offset, true);
+      const length = Math.hypot(...n);
+      if (!records && Math.hypot(...original) > 0 &&
+          (!Number.isFinite(length) || length === 0 || n.some(v => !Number.isFinite(v)) ||
+           n.reduce((sum, v, k) => sum + v * original[k], 0) <= 0)) {
+        fail('PRECISION_LIMIT', 'STL float32 conversion collapses or reverses a triangle');
       }
+      const nx = length ? n[0] / length : 0, ny = length ? n[1] / length : 0, nz = length ? n[2] / length : 0;
       out.setFloat32(at, nx, true); out.setFloat32(at + 4, ny, true); out.setFloat32(at + 8, nz, true);
     }
     item.used += RECORD; item.file.count++;

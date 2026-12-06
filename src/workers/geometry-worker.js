@@ -32,13 +32,11 @@ self.addEventListener('message', async event => {
             chunks.push({ positions: Float32Array.from(positions) });
           },
         });
-        decoded.previewTriangles = decoded.triangles;
-        decoded.previewReduced = false;
       } finally {
         await workspace?.remove();
       }
-      const { triangles, previewTriangles, previewReduced } = decoded;
-      self.postMessage({ id, ok: true, result: { chunks, metadata: { bounds, triangles, previewTriangles, previewReduced } } },
+      const { triangles } = decoded;
+      self.postMessage({ id, ok: true, result: { chunks, metadata: { bounds, triangles } } },
         chunks.map(chunk => chunk.positions.buffer));
       return;
     }

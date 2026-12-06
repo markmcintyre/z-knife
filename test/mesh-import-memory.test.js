@@ -41,16 +41,12 @@ test('worker preserves every source facet in bounded preview chunks', async () =
       return response.result;
     };
     const small = await load(makeFile(2));
-    assert.equal(small.metadata.previewReduced, false);
-    assert.equal(small.metadata.previewTriangles, 2);
     assert.equal(small.chunks[0].positions.length, 18);
     assert.deepEqual(small.metadata.bounds, { min: [0, 0, 0], max: [101, 1, 0] });
 
     const file = makeFile(256001);
     const large = await load(file);
     assert.equal(large.metadata.triangles, 256001);
-    assert.equal(large.metadata.previewReduced, false);
-    assert.equal(large.metadata.previewTriangles, 256001);
     assert.deepEqual(large.metadata.bounds, small.metadata.bounds);
     let face = 0;
     for (const chunk of large.chunks) {

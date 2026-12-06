@@ -37,6 +37,14 @@ test('rejects invalid UTF-8 in ASCII STL', async () => {
   await assert.rejects(collect(new Blob(['solid ', new Uint8Array([0xff]), '\nendsolid\n'])), { code: 'INVALID_STL' });
 });
 
+test('rejects oversized ASCII numeric tokens in normals and vertices', async () => {
+  const long = '1'.repeat(1025);
+  for (const [normal, vertex] of [[long, '0'], ['0', long]]) {
+    const text = `solid x\nfacet normal ${normal} 0 1\nouter loop\nvertex ${vertex} 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid x\n`;
+    await assert.rejects(collect(new Blob([text])), { code: 'RESOURCE_LIMIT', message: 'ASCII STL numeric token exceeds 1024 characters' });
+  }
+});
+
 test('streams ASCII syntax and rejects truncated or malformed files', async () => {
   const source = 'solid x\nfacet normal 0 0 1 outer loop vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endloop endfacet\nendsolid x\n';
   assert.deepEqual(await collect(new Blob([source])), { triangles: 1, facets: [{ first: 0, values: [0, 0, 0, 1, 0, 0, 0, 1, 0] }] });

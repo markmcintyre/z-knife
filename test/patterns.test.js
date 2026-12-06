@@ -153,6 +153,65 @@ test('hexagon uses shared lattice edges exactly once and has regular interior ce
   }
 });
 
+test('trapezoid and brick use shared finite edges without duplicates', () => {
+  const expected = {
+    trapezoid: [[[30,35],[45,35]], [[30,35],[35,45]], [[45,35],[40,45]]],
+    brick: [[[30,35],[35,35]], [[30,35],[30,40]], [[35,40],[35,45]]],
+  };
+  for (const pattern of Object.keys(expected)) {
+    const lines = paths(pattern, 10).map(p => p.points);
+    const edgeKey = line => line.map(key).sort().join(':');
+    const edges = new Set(lines.map(edgeKey));
+    assert.equal(edges.size, lines.length, `${pattern} has duplicate edges`);
+    for (const edge of expected[pattern]) assert.ok(edges.has(edgeKey(edge)), `${pattern} missing ${edge}`);
+  }
+});
+
+test('new cell footprints fit the bed at any rotation', () => {
+  const shapes = {
+    trapezoid: [[0,0],[1.5,0],[1,1],[.5,1]],
+    brick: [[0,0],[1,0],[1,.5],[0,.5]],
+  };
+  for (const [pattern, vertices] of Object.entries(shapes)) for (const rotation of [0, 17, 45, 90, 137]) {
+    const bedWidth = 200, bedDepth = 70;
+    const side = fitPatternToBed({pattern,bedWidth,bedDepth,rotation}).sideLength;
+    const angle = rotation * Math.PI / 180;
+    let width = 0, depth = 0;
+    for (const shape of [vertices]) {
+      const c = Math.cos(angle), s = Math.sin(angle);
+      const points = shape.map(([x,y]) => [c*x-s*y,s*x+c*y]);
+      width = Math.max(width, (Math.max(...points.map(p=>p[0])) - Math.min(...points.map(p=>p[0]))) * side);
+      depth = Math.max(depth, (Math.max(...points.map(p=>p[1])) - Math.min(...points.map(p=>p[1]))) * side);
+    }
+    assert.ok(width <= bedWidth + 1e-9 && depth <= bedDepth + 1e-9);
+    assert.ok(Math.abs(width-bedWidth) < 1e-9 || Math.abs(depth-bedDepth) < 1e-9);
+  }
+});
+
+test('every generated region fits the bed when rotated for printing', async () => {
+  const modelBounds = { min:[-120,-120,0], max:[120,120,10] };
+  for (const pattern of ['square','rectangle','triangle','right-triangle','rhombus','hexagon','trapezoid','brick']) {
+    const fit = fitPatternToBed({ pattern, bedWidth:70, bedDepth:40 });
+    for (const rotation of [0, 17, 45]) {
+      const svgText = generatePatternSvg({ bounds:modelBounds, pattern, rotation, ...fit });
+      const spec = await prepareCut({ revision:1, modelId:'bed-fit', bounds:modelBounds, svgText, clearance:0 });
+      const angle = -rotation * Math.PI / 180, c = Math.cos(angle), s = Math.sin(angle);
+      for (const region of spec.regions.filter(region => region.retained)) {
+        const points = region.rings.flat().map(i => spec.graph.points[i]).map(([x,y]) => [c*x-s*y,s*x+c*y]);
+        const span = axis => Math.max(...points.map(p => p[axis])) - Math.min(...points.map(p => p[axis]));
+        assert.ok(span(0) <= 70 + 1e-6 && span(1) <= 40 + 1e-6, `${pattern} region exceeds bed at ${rotation}°: ${span(0)} × ${span(1)}`);
+      }
+    }
+  }
+});
+
+test('new tilings reject excessive cell counts and unsafe offsets', () => {
+  for (const pattern of ['trapezoid','brick']) {
+    assert.throws(() => generatePatternSvg({bounds,pattern,sideLength:0.001}), /size limit/);
+    assert.throws(() => generatePatternSvg({bounds,pattern,sideLength:10,svgTransform:{offsetX:1e20}}), /size limit/);
+  }
+});
+
 test('rotation is counterclockwise in model space and exact at quadrants', () => {
   const original=paths('hexagon',5,0).map(p=>p.points);
   const rotated=paths('hexagon',5,90).map(p=>p.points);
@@ -168,11 +227,32 @@ test('rotation is counterclockwise in model space and exact at quadrants', () =>
 });
 
 test('generated tilings feed the existing prepared cut graph', async () => {
-  for (const pattern of ['square','rectangle','triangle','right-triangle','rhombus','hexagon']) {
+  for (const pattern of ['square','rectangle','triangle','right-triangle','rhombus','hexagon','trapezoid','brick']) {
     const svgText=generatePatternSvg({bounds,pattern,sideLength:10,cellHeight:7});
     const spec=await prepareCut({revision:1,modelId:'tiling',bounds,svgText});
     assert.ok(spec.graph.edges.some(edge=>edge.knife),pattern);
   }
+});
+
+test('translated and scaled generated patterns keep covering the model', async () => {
+  const modelBounds = { min: [-50,-40,0], max: [50,40,10] };
+  for (const pattern of ['square', 'rectangle', 'triangle', 'right-triangle', 'rhombus', 'hexagon', 'trapezoid', 'brick']) {
+    for (const transform of [{ offsetX: 500, offsetY: -320, scale: 1 }, { offsetX: -173, offsetY: 129, scale: 0.7 }]) {
+      const svgText = generatePatternSvg({ bounds: modelBounds, pattern, sideLength: 10, cellHeight: 8, rotation: 17, svgTransform: transform });
+      const spec = await prepareCut({ revision: 1, modelId: 'coverage', bounds: modelBounds, svgText, svgTransform: transform, clearance: 0 });
+      for (const [axis, wall] of [[0,-50],[0,50],[1,-40],[1,40]]) {
+        assert.ok(spec.graph.edges.some(edge => edge.knife && [edge.a, edge.b].some(i => Math.abs(spec.graph.points[i][axis] - wall) < 1e-7)), `${pattern} does not reach ${axis}:${wall}`);
+      }
+    }
+  }
+});
+
+test('a translated model wholly inside a large square cell remains exportable', async () => {
+  const modelBounds = { min: [-5,-5,0], max: [5,5,10] };
+  const svgTransform = { offsetX: 50, offsetY: 50, scale: 1 };
+  const svgText = generatePatternSvg({ bounds: modelBounds, pattern: 'square', sideLength: 100, svgTransform });
+  const spec = await prepareCut({ revision: 1, modelId: 'inside-cell', bounds: modelBounds, svgText, svgTransform, clearance: 0 });
+  assert.ok(!spec.graph.edges.some(edge => edge.knife));
 });
 
 test('invalid inputs and excessive tilings fail before generation', () => {

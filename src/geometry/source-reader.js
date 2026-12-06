@@ -113,8 +113,9 @@ export async function visitStlFacets(file, { onBatch, onProgress, profiler, batc
           token = '';
           state = 'endline';
         } else {
-          token += c;
           const expected = grammar[step];
+          if (expected === '#' && token.length >= 1024) throw new GeometryError('RESOURCE_LIMIT', 'ASCII STL numeric token exceeds 1024 characters');
+          token += c;
           if (expected !== '#' && !expected.startsWith(token) && !(step === 0 && 'endsolid'.startsWith(token))) {
             invalid(`Expected ${expected} in ASCII STL`);
           }
