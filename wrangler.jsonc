@@ -1,0 +1,11 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "z-knife",
+  "compatibility_date": "2026-12-06",
+  "assets": {
+    "directory": "./dist"
+  },
+  "routes": [
+    { "pattern": "z-knife.cybr.org", "custom_domain": true }
+  ]
+}

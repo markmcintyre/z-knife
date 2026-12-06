@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
+    "deploy": "npm run build && wrangler deploy",
     "test": "node --test"
   },
   "dependencies": {
@@ -17,6 +18,7 @@
     "three": "0.185.1"
   },
   "devDependencies": {
-    "vite": "8.2.1"
+    "vite": "8.2.1",
+    "wrangler": "^4.171.0"
   }
 }

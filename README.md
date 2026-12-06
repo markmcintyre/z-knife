@@ -11,6 +11,8 @@ npm install
 npm run dev
 ```
 
+Deploy to Cloudflare Workers at `z-knife.cybr.org` with `npx wrangler login` followed by `npm run deploy`. The `cybr.org` zone must be active in the selected Cloudflare account; Wrangler provisions the custom domain. For CI, authenticate Wrangler with a Cloudflare API token and account ID.
+
 Choose an STL or OBJ and enter the printer bed width and depth in millimeters. Model units are interpreted as millimeters. Under **Model**, set the desired X width and Y height; the aspect-ratio lock links them, while Z depth stays unchanged. Resizing keeps the model's XY center fixed and applies to the cut and exported STL files. Models initially face the camera along the Z axis, with positive Y up; orbit to inspect other sides. Choose a shape and rotation, then cut the model. To use custom paths instead, select **SVG file** as the shape and choose an SVG; it is applied immediately. The SVG viewBox is fitted proportionally to the model's XY bounds, centered, and Y-inverted. Under **Advanced settings → Position & scale**, adjust model-space offsets and uniform scale, or use the viewport handles; scale pivots around the model center.
 
 Drag the divider beside the sidebar to resize it. The focused divider also supports arrow keys, Home, and End. The sidebar width is saved in the browser for future sessions.
