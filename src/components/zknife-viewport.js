@@ -44,24 +44,21 @@ export class ZKnifeViewport extends HTMLElement {
         .empty {
           top: 50%;
           left: 50%;
-          width: min(320px, calc(100% - 48px));
-          transform: translate(-50%, -50%);
-          text-align: center;
+          width: min(820px, calc(100% - 48px)); min-height: min(480px, calc(100% - 48px));
+          transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; justify-content: center;
+          padding: 24px; box-sizing: border-box; border: 1px dashed #806799; border-radius: 24px;
+          background: radial-gradient(ellipse at 50% 35%, #6b3a8640, transparent 55%), radial-gradient(ellipse at 50% 80%, #48345a26, transparent 65%), #19212b66; text-align: center;
         }
+        :host([drag-over]) .empty { border: 3px dashed #cba3eb; box-shadow: 0 0 24px #a76bd055; }
         .empty[hidden] { display: none; }
-        .empty-mark {
-          display: grid;
-          place-items: center;
-          width: 48px;
-          height: 48px;
-          margin: 0 auto 16px;
-          border: 1px solid #303d4a;
-          border-radius: 12px;
-          background: #19212b;
-          color: var(--accent, #bea0df);
-        }
-        .empty h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
-        .empty p { margin: 0; color: #9aaab8; font-size: 13px; line-height: 1.6; }
+        .empty-mark { width: min(300px, 80%); margin: 0 auto 22px; color: #bda0df; }
+        .empty-mark svg { display: block; width: 100%; height: auto; }
+        .empty h2 { margin: 0 0 8px; font-size: 30px; font-weight: 700; }
+        .empty p { margin: 0; color: #b4b1c1; font-size: 16px; line-height: 1.5; }
+        .empty .browse { pointer-events: auto; margin: 22px 0; padding: 12px 28px; border: 0; border-radius: 10px; background: #7d2db7; color: white; font: 600 15px system-ui; cursor: pointer; }
+        .empty .browse:focus-visible { outline: 2px solid #bea0df; outline-offset: 3px; }
+        .empty .privacy { margin-top: 12px; }
+        :host([has-model]) .empty .browse, :host([has-model]) .empty .privacy, :host([has-model]) .empty .formats { display: none; }
         .legend {
           right: 20px;
           bottom: 20px;
@@ -78,6 +75,14 @@ export class ZKnifeViewport extends HTMLElement {
         }
         .legend strong { color: #eef3f6; font-weight: 600; }
         .legend[hidden] { display: none; }
+        :host([cutting]) .camera-toolbar { display: none; }
+        .empty:not([hidden]) ~ .camera-toolbar { display: none; }
+        .camera-toolbar { pointer-events: auto; gap: 4px; padding: 5px; }
+        .camera-toolbar button { display: grid; place-items: center; width: 42px; height: 42px; padding: 9px; border: 0; border-radius: 8px; color: #eef3f6; background: transparent; cursor: pointer; }
+        .camera-toolbar button:hover { background: #39404c; }
+        .camera-toolbar button[aria-pressed="true"] { background: #7d2db7; }
+        .camera-toolbar button:focus-visible { outline: 2px solid #bea0df; outline-offset: 2px; }
+        .camera-toolbar svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
         @media (max-width: 480px) {
           .legend { right: 12px; bottom: 12px; left: 12px; justify-content: center; }
         }
@@ -86,17 +91,23 @@ export class ZKnifeViewport extends HTMLElement {
       <div class="handles"></div>
       <div class="empty">
         <div class="empty-mark" aria-hidden="true">
-          <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
-            <path d="M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z M4 7l8 4.5L20 7 M12 11.5v10"/>
+          <svg viewBox="0 0 300 110">
+            <path fill="#d8c4ed" d="M10 28 58 2l48 26-48 26Z"/><path fill="#a69ab8" d="M10 28v42l48 28V54Z"/><path fill="#765297" d="M106 28v42L58 98V54Z"/>
+            <path d="M125 50h26m-8-8 8 8-8 8" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <defs><g id="cut-block"><path fill="#d8c4ed" d="M0 13 24 0l24 13-24 13Z"/><path fill="#a69ab8" d="M0 13v32l24 13V26Z"/><path fill="#765297" d="M48 13v32L24 58V26Z"/></g></defs>
+            <use href="#cut-block" x="216" y="1"/><use href="#cut-block" x="189" y="17"/><use href="#cut-block" x="243" y="17"/><use href="#cut-block" x="216" y="33"/>
           </svg>
         </div>
-        <h2>No model in view</h2>
-        <p>Choose an STL file to get started.</p>
+        <h2>Drop your model here</h2>
+        <p>Or choose a file to get started.</p>
+        <button class="browse" type="button">Browse…</button>
+        <p class="privacy"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg> Files stay on this device · No upload, no account</p>
       </div>
-      <div class="legend" aria-label="Viewport controls">
-        <span><strong>Orbit</strong> left drag</span>
-        <span><strong>Pan</strong> right drag</span>
-        <span><strong>Zoom</strong> scroll</span>
+      <div class="legend camera-toolbar" role="group" aria-label="Viewport controls">
+        <button type="button" data-camera-mode="orbit" aria-label="Orbit" title="Orbit" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 12V5a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v7c0 4-2 6-6 6h-2c-3 0-4-1-6-3l-3-4a1.5 1.5 0 0 1 2-2l3 2Z"/></svg></button>
+        <button type="button" data-camera-mode="pan" aria-label="Pan" title="Pan" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></svg></button>
+        <button type="button" data-zoom="in" aria-label="Zoom in" title="Zoom in"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6M10 7v6"/></svg></button>
+        <button type="button" data-zoom="out" aria-label="Zoom out" title="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6"/></svg></button>
       </div>
       <div class="legend inspect-legend" aria-label="Inspection controls" hidden>
         <span><strong>Rotate</strong> drag</span>
@@ -108,6 +119,7 @@ export class ZKnifeViewport extends HTMLElement {
     this.canvas = this.shadowRoot.querySelector('canvas');
     this.handleLayer = this.shadowRoot.querySelector('.handles');
     this.emptyState = this.shadowRoot.querySelector('.empty');
+    this.shadowRoot.querySelector('.browse').addEventListener('click', () => this.dispatchEvent(new Event('choosemodel')));
     this.normalLegend = this.shadowRoot.querySelector('.legend');
     this.inspectLegend = this.shadowRoot.querySelector('.inspect-legend');
     this.scene = new THREE.Scene();
@@ -119,6 +131,23 @@ export class ZKnifeViewport extends HTMLElement {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.addEventListener('change', () => this.focusRenderer.invalidate());
+    this.normalLegend.addEventListener('click', (event) => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      if (button.dataset.cameraMode) {
+        const pan = button.dataset.cameraMode === 'pan';
+        this.controls.mouseButtons.LEFT = pan ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+        this.controls.touches.ONE = pan ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
+        for (const choice of this.normalLegend.querySelectorAll('[data-camera-mode]')) {
+          choice.setAttribute('aria-pressed', String(choice === button));
+        }
+      } else if (button.dataset.zoom && this.controls.enabled) {
+        const factor = button.dataset.zoom === 'in' ? 0.8 : 1.25;
+        this.camera.position.sub(this.controls.target).multiplyScalar(factor).add(this.controls.target);
+        this.controls.update();
+        this.focusRenderer.invalidate();
+      }
+    });
 
     this.meshGroup = new THREE.Group();
     this.overlayGroup = new THREE.Group();
@@ -768,6 +797,11 @@ export class ZKnifeViewport extends HTMLElement {
       target: this.controls.target.clone(), near: this.camera.near, far: this.camera.far,
       controlsEnabled: this.controls.enabled, overlayVisible: this.overlayGroup.visible,
     };
+    const materialColors = this.meshGroup.children.map(mesh => ({ material: mesh.material, color: mesh.material.color.clone(), emissive: mesh.material.emissive.clone() }));
+    for (const { material } of materialColors) {
+      material.color.multiplyScalar(0.55);
+      material.emissive.multiplyScalar(0.55);
+    }
     this.controls.enabled = false;
     this.overlayGroup.visible = false;
     const radius = Math.max(Math.hypot(plateWidth / 2, plateHeight / 2, size.z / 2 + plateDepth), 1);
@@ -775,7 +809,7 @@ export class ZKnifeViewport extends HTMLElement {
     const halfAngle = Math.min(halfVertical, Math.atan(Math.tan(halfVertical) * this.camera.aspect));
     // Lay the work on an upward-facing table and view it from above the near edge.
     const direction = new THREE.Vector3(0.3, 0.9, 1.7).normalize();
-    const distance = Math.max(this.camera.position.distanceTo(center), radius * 1.1 / Math.sin(halfAngle));
+    const distance = radius * 1.05 / Math.sin(halfAngle);
     const cutPosition = center.clone().addScaledVector(direction, distance);
     const cutQuaternion = new THREE.Quaternion();
     // Widen clipping planes without changing the saved view; camera motion starts
@@ -786,7 +820,7 @@ export class ZKnifeViewport extends HTMLElement {
     const started = performance.now();
     this.cutAnimation = {
       spec, pivot, content, plate, trailGeometry, core, glow, beam, particleGeometry, particles,
-      dust, dustGeometry, dustCount, impactLight, heatCells,
+      dust, dustGeometry, dustCount, impactLight, heatCells, materialColors,
       segments, gaps, gapIndex: 0, gapTransition: null, total, width, extent, z, progress, heatStart: 0, heatEnd: 0, saved, started, center, radius, direction, cutPosition, cutQuaternion, plateWidth, fraction: 0,
       cameraOffset: new THREE.Vector3(), cameraPosition: new THREE.Vector3(),
       cameraMatrix: new THREE.Matrix4(), orbitAxis: new THREE.Vector3(0, 1, 0),
@@ -892,6 +926,10 @@ export class ZKnifeViewport extends HTMLElement {
 
   disposeCutAnimation(animation, retainTrail) {
     this.cutAnimation = null;
+    for (const { material, color, emissive } of animation.materialColors) {
+      material.color.copy(color);
+      material.emissive.copy(emissive);
+    }
     animation.content.remove(this.meshGroup);
     this.scene.add(this.meshGroup);
     this.scene.remove(animation.pivot);

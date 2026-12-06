@@ -78,14 +78,14 @@ export class ZKnifeApp extends HTMLElement {
         * { box-sizing: border-box; }
         .layout {
           display: grid;
-          grid-template-columns: minmax(260px, min(var(--sidebar-width, 380px), calc(100% - 360px))) minmax(0, 1fr);
+          grid-template-columns: minmax(292px, min(calc(var(--sidebar-width, 380px) + 32px), calc(100% - 360px))) minmax(0, 1fr);
           height: 100%; min-height: 0;
         }
         .viewport-area { grid-column: 2; grid-row: 1; position: relative; min-width: 0; min-height: 0; }
         zknife-viewport { width: 100%; height: 100%; }
         .cut-progress {
-          position: absolute; z-index: 1; bottom: 80px; left: 50%; transform: translateX(-50%);
-          width: min(420px, calc(100% - 32px)); padding: 10px 14px;
+          position: absolute; z-index: 1; bottom: 20px; right: 20px;
+          width: min(420px, calc(100% - 40px)); padding: 10px 14px;
           border: 1px solid #52616e; border-radius: 9px; background: #19212bf2;
           box-shadow: 0 6px 20px #0008; color: #eef3f6; pointer-events: none;
           font-size: 13px; line-height: 1.4; overflow-wrap: anywhere;
@@ -93,11 +93,8 @@ export class ZKnifeApp extends HTMLElement {
         .cut-progress-row { display: flex; align-items: baseline; gap: 12px; min-width: 0; white-space: nowrap; }
         .cut-progress-message { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
         .cut-progress-count { flex: 0 1 auto; max-width: 55%; overflow: hidden; text-overflow: ellipsis; text-align: right; font-variant-numeric: tabular-nums; }
-        .layout:has(.cut-progress:not([hidden])) aside .status {
-          position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-          overflow: hidden; clip-path: inset(50%); white-space: nowrap;
-        }
         .cut-progress .progress { display: block; margin-top: 8px; }
+        .file-card.drag-over, .viewport-area.drag-over:has(zknife-viewport[has-model]) { outline: 2px solid #a76bd0; outline-offset: -3px; }
         .view-switch {
           grid-column: 2; grid-row: 1; z-index: 2; align-self: start; justify-self: start;
           display: inline-flex; gap: 2px; margin: 16px 0 0 20px; padding: 3px;
@@ -105,20 +102,21 @@ export class ZKnifeApp extends HTMLElement {
           box-shadow: 0 6px 20px #0006;
         }
         .view-switch button { min-height: 34px; padding: 6px 11px; border: 0; background: transparent; color: #bac9d1; font-size: 13px; }
-        .view-switch button[aria-pressed="true"] { background: var(--accent-surface); color: #f0e4fa; }
+        .view-switch button[aria-pressed="true"] { background: #7d2db7; color: #fff; }
         .view-switch button:hover:not(:disabled) { background: var(--accent-surface-hover); }
+        .view-switch button[aria-pressed="true"]:hover:not(:disabled) { background: #69249a; }
         aside {
           grid-column: 1;
           grid-row: 1;
-          display: flex;
+          position: relative; z-index: 1; display: flex;
           flex-direction: column;
-          min-height: 0;
-          background: #19212b;
-          border-right: 1px solid #303d4a;
+          min-width: 0; min-height: 0; margin: 16px;
+          overflow: hidden; border: 1px solid #303d4a; border-radius: 12px;
+          background: #19212b; box-shadow: 0 12px 36px #000b, 0 3px 12px #0008;
         }
         .sidebar-resizer {
           grid-column: 1; grid-row: 1; z-index: 3; justify-self: end;
-          position: relative; width: 14px; margin-right: -7px; cursor: col-resize;
+          position: relative; width: 14px; margin-right: 9px; cursor: col-resize;
           touch-action: none; user-select: none;
         }
         .sidebar-resizer::after {
@@ -137,6 +135,7 @@ export class ZKnifeApp extends HTMLElement {
         .sidebar-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-color: #43515d transparent; }
         .section { padding: 22px 24px; border-bottom: 1px solid #303d4a; }
         .section-header { display: flex; align-items: baseline; gap: 10px; margin-bottom: 13px; }
+        .section-header > svg { width: 20px; height: 20px; flex: none; color: #70468f; align-self: center; }
         h2 { margin: 0; color: #eef3f6; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
         p { margin: 0; color: #a5b3bd; }
         .description { margin: -4px 0 14px; font-size: 12px; line-height: 1.5; }
@@ -257,16 +256,26 @@ export class ZKnifeApp extends HTMLElement {
         .results-panel button { border-color: #cfc5d6; background: #fff; color: #302836; }
         .results-panel button:hover:not(:disabled) { background: #f0e8f7; border-color: #9470b2; }
         .results-panel button:disabled { opacity: 1; border-color: #ddd4e4; background: #e9e3ed; color: #716579; }
-        .results-panel .primary { border-color: #bea0df; background: #bea0df; color: #251633; }
-        .results-panel .primary:hover:not(:disabled) { border-color: #a984d0; background: #a984d0; }
+        .results-panel .primary:not(:disabled) { border-color: #7d2db7; background: #7d2db7; color: #fff; }
+        .results-panel .primary:hover:not(:disabled) { border-color: #69249a; background: #69249a; }
         .results-panel .pieces .piece-select { border-color: transparent; background: transparent; }
         .results-panel button[aria-pressed="true"]:not(.piece-select) { border-color: #9872b7; background: #eadff4; color: #382446; }
         .results-panel .primary { min-height: 36px; }
         .results-panel .results-actions { display: flex; gap: 6px; }
         .results-panel .results-actions button { min-width: 0; min-height: 36px; padding: 6px; font-size: 13px; }
         .results-panel #exportAll, .results-panel #exportSelected { flex: 1 1 0; }
+        .results-panel .collapse-results { min-height: 28px; width: 28px; padding: 0; border: 0; background: transparent; font-size: 20px; line-height: 1; }
+        .results-panel:has(.collapse-results[aria-expanded="false"]) > :not(.section-header) { display: none; }
         .action-bar { padding: 15px 24px 20px; border-top: 1px solid #364450; background: #1c2730; }
         .status { max-height: 100px; overflow: auto; margin-top: 10px; color: #acbbc4; font-size: 11px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .status-panel { position: absolute; z-index: 2; left: 20px; bottom: 20px; display: flex; align-items: flex-start; gap: 8px; width: min(360px, calc(100% - 40px)); padding: 10px 12px; border: 1px solid #52616e; border-radius: 9px; background: #19212bf2; box-shadow: 0 6px 20px #0008; }
+        .status-panel .status { flex: 1; min-width: 0; margin: 0; font-size: 13px; color: #eef3f6; }
+        .status-panel .status.warning { color: #f1ce82; }
+        .status-panel .status.error { color: #ffb1a9; }
+        .status-panel button { flex: none; min-height: 24px; width: 24px; padding: 0; border: 0; background: transparent; color: #eef3f6; font-size: 20px; }
+        .status-icon { flex: none; width: 20px; height: 20px; color: #f1ce82; }
+        .status-panel[data-kind="error"] .status-icon { color: #ffb1a9; }
+        .status-panel[data-kind="error"] .warning-icon, .status-panel:not([data-kind="error"]) .error-icon { display: none; }
         .status.error { color: #ffb1a9; }
         .status.ok { color: var(--accent); }
         .status.warning { color: #f1ce82; }
@@ -287,8 +296,8 @@ export class ZKnifeApp extends HTMLElement {
           color: #302836; font-size: 14px;
         }
         aside button:hover:not(:disabled), aside .file-picker:hover { background: #f0e8f7; border-color: #9470b2; }
-        aside .primary { min-height: 46px; border-color: #bea0df; background: #bea0df; color: #251633; font-size: 16px; }
-        aside .primary:hover:not(:disabled) { border-color: #a984d0; background: #a984d0; }
+        aside .primary:not(:disabled) { min-height: 46px; border-color: #7d2db7; background: #7d2db7; color: #fff; font-size: 16px; }
+        aside .primary:hover:not(:disabled) { border-color: #69249a; background: #69249a; }
         aside .primary:disabled { opacity: 1; border-color: #ddd4e4; background: #e9e3ed; color: #716579; }
         aside .quiet { border-color: transparent; background: transparent; color: #674288; }
         aside .quiet:hover:not(:disabled) { background: #eee5f5; }
@@ -325,11 +334,14 @@ export class ZKnifeApp extends HTMLElement {
           .layout { display: flex; flex-direction: column; min-height: 100dvh; }
           .sidebar-resizer { display: none; }
           .viewport-area { height: 50vh; min-height: 360px; }
+          .cut-progress { right: 12px; bottom: 12px; width: min(420px, calc(100% - 24px)); }
+          .status-panel { left: 12px; bottom: 76px; width: min(360px, calc(100% - 24px)); }
           .results-panel { position: static; align-self: center; width: calc(100% - 24px); max-height: 320px; margin: 12px; padding: 10px; gap: 7px; }
           .view-switch { position: absolute; top: 16px; left: 16px; margin: 0; }
           .layout { position: relative; }
           .results-panel .primary { min-height: 32px; }
-          aside { min-height: auto; border-top: 1px solid #303d4a; border-right: 0; }
+          aside { min-height: auto; margin: 12px; overflow: visible; border: 1px solid #d9d1df; }
+          aside .action-bar { border-radius: 0 0 11px 11px; }
           .sidebar-scroll { overflow: visible; }
           .action-bar { position: sticky; bottom: 0; z-index: 2; }
         }
@@ -342,22 +354,28 @@ export class ZKnifeApp extends HTMLElement {
             <div class="cut-progress-row" aria-hidden="true"><span id="cutProgressMessage" class="cut-progress-message"></span><span id="cutProgressCount" class="cut-progress-count"></span></div>
             <progress id="cutProgressBar" class="progress" aria-label="Cutting progress"></progress>
           </div>
+          <div id="statusPanel" class="status-panel" hidden>
+            <svg class="status-icon warning-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 2 21h20L12 3ZM12 9v5m0 3h.01"/></svg>
+            <svg class="status-icon error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></svg>
+            <div id="status" class="status" role="status" aria-live="polite"></div>
+            <button id="dismissStatus" type="button" aria-label="Dismiss message">×</button>
+          </div>
         </div>
         <div class="sidebar-resizer" role="separator" tabindex="0" title="Drag to resize sidebar" aria-label="Resize sidebar" aria-orientation="vertical" aria-controls="sidebar" aria-valuemin="260" aria-valuemax="640" aria-valuenow="380"></div>
-        <div class="view-switch" role="group" aria-label="Workspace view">
+        <div class="view-switch" role="group" aria-label="Workspace view" hidden>
           <button id="viewSource" type="button" aria-pressed="true" disabled>Source</button>
           <button id="viewRegions" type="button" aria-pressed="false" disabled>Cut regions</button>
         </div>
         <section id="piecesSection" class="results-panel" aria-labelledby="piecesTitle" hidden>
-          <div class="section-header"><h2 id="piecesTitle">Cut regions</h2><span id="piecesCount" class="input-note pieces-count"></span></div>
-          <div class="results-actions">
+          <div class="section-header"><h2 id="piecesTitle">Cut regions</h2><span id="piecesCount" class="input-note pieces-count"></span><button id="toggleResults" class="collapse-results" type="button" aria-label="Collapse cut regions" aria-expanded="true" aria-controls="resultsActions regionSpacingControl colorRegionsControl pieces">−</button></div>
+          <div id="resultsActions" class="results-actions">
             <button id="exportAll" class="primary" disabled>Download all</button>
             <button id="exportSelected" disabled>Export selected</button>
           </div>
-          <label class="stack" for="regionSpacing"><span class="spacing-heading"><span>Region spacing</span><output id="regionSpacingValue" for="regionSpacing">0%</output></span>
+          <label id="regionSpacingControl" class="stack" for="regionSpacing"><span class="spacing-heading"><span>Region spacing</span><output id="regionSpacingValue" for="regionSpacing">0%</output></span>
             <input id="regionSpacing" type="range" min="0" max="100" step="1" value="0" disabled />
           </label>
-          <label class="color-regions" for="colorRegions"><span>Color regions</span><input id="colorRegions" type="checkbox" role="switch" disabled /></label>
+          <label id="colorRegionsControl" class="color-regions" for="colorRegions"><span>Color regions</span><input id="colorRegions" type="checkbox" role="switch" disabled /></label>
           <ul id="pieces" class="pieces" aria-label="Cut regions"></ul>
         </section>
         <aside id="sidebar" aria-label="Cut setup">
@@ -367,7 +385,7 @@ export class ZKnifeApp extends HTMLElement {
           </header>
           <div class="sidebar-scroll">
             <section class="section" aria-labelledby="modelTitle">
-              <div class="section-header"><h2 id="modelTitle">Model</h2></div>
+              <div class="section-header">${regionIcon('<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z M4 7.5l8 4.5 8-4.5M12 12v9"/>')}<h2 id="modelTitle">Model</h2></div>
               <div class="stack">
                 <div class="file-card">
                   <span class="file-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="m12 3 7.5 4.2v9.6L12 21l-7.5-4.2V7.2L12 3Z" stroke="currentColor" stroke-width="1.5"/><path d="m4.5 7.2 7.5 4.3 7.5-4.3M12 11.5V21" stroke="currentColor" stroke-width="1.5"/></svg></span>
@@ -385,7 +403,7 @@ export class ZKnifeApp extends HTMLElement {
             </section>
 
             <section id="patternSection" class="section" aria-labelledby="patternTitle" hidden>
-              <div class="section-header"><h2 id="patternTitle">Pattern</h2></div>
+              <div class="section-header">${regionIcon('<path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>')}<h2 id="patternTitle">Pattern</h2></div>
               <div class="stack">
                 <div class="shape-field">
                   <span id="shapeLabel" class="shape-label">Shape</span>
@@ -393,36 +411,50 @@ export class ZKnifeApp extends HTMLElement {
                     ${PATTERN_SHAPES.map((shape) => `<button type="button" data-shape="${shape.value}" data-label="${shape.label}" aria-label="${shape.label}" aria-pressed="${shape.value === 'square'}"><span class="shape-icon" aria-hidden="true"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">${shape.drawing}</svg></span>${shape.value === 'svg' ? '<span>SVG</span>' : ''}</button>`).join('')}
                   </div>
                 </div>
-                <div id="generatedOptions" class="stack">
-                  <div class="shape-field">
-                    <label for="patternRotation" class="shape-label">Rotation (degrees)</label>
-                    <div class="rotation-control">
-                      <input id="patternRotationRange" type="range" min="0" max="360" step="1" value="0" aria-label="Pattern rotation" />
-                      <input id="patternRotation" type="number" step="any" value="0" />
-                    </div>
-                  </div>
-                </div>
                 <div id="svgOptions" class="stack" hidden>
                   <input id="svg" type="file" accept=".svg,image/svg+xml" aria-label="Choose SVG file" hidden />
                   <p id="svgFileName" class="hint">No SVG selected</p>
                 </div>
-                <section id="advancedSection" class="stack settings-section" aria-label="Pattern position" hidden>
-                  <span class="shape-label">Pattern position</span>
-                  <div class="grid-2">
-                    <label class="stack">X offset<input id="svgOffsetX" type="number" step="1" value="0" /></label>
-                    <label class="stack">Y offset<input id="svgOffsetY" type="number" step="1" value="0" /></label>
+                <details id="advancedSection" hidden>
+                  <summary>Pattern options</summary>
+                  <div class="details-body" aria-label="Pattern position">
+                    <div id="generatedOptions" class="shape-field">
+                      <label for="patternRotation" class="shape-label">Rotation (degrees)</label>
+                      <div class="rotation-control">
+                        <input id="patternRotationRange" type="range" min="0" max="360" step="1" value="0" aria-label="Pattern rotation" />
+                        <input id="patternRotation" type="number" step="any" value="0" />
+                      </div>
+                    </div>
+                    <div class="grid-2">
+                      <label class="stack">X offset<input id="svgOffsetX" type="number" step="1" value="0" /></label>
+                      <label class="stack">Y offset<input id="svgOffsetY" type="number" step="1" value="0" /></label>
+                    </div>
                   </div>
-                </section>
-                <section class="stack settings-section" aria-labelledby="slicingSettingsTitle">
-                  <h3 id="slicingSettingsTitle">Slicing Settings</h3>
+                </details>
+              </div>
+            </section>
+            <section id="printBedSection" class="section" aria-labelledby="slicingSettingsTitle" hidden>
+              <div class="section-header">${regionIcon('<path d="M4 20V4h16v16M3 20h18M8 17h8M9 4v5h6V4M10 9l2 3 2-3"/>')}<h2 id="slicingSettingsTitle">Print bed</h2></div>
+              <div class="stack">
                   <div id="bedFitOptions" class="stack">
                     <label class="color-regions"><span>Fit segments to bed size</span><input id="fitToBed" type="checkbox" role="switch" checked /></label>
-                    <div class="grid-2">
+                    <div id="bedDimensions" class="grid-2">
                       <label class="stack">Bed width · X (mm)<input id="bedWidth" type="number" min="0" step="any" value="180" /></label>
                       <label class="stack">Bed depth · Y (mm)<input id="bedDepth" type="number" min="0" step="any" value="180" /></label>
                     </div>
                   </div>
-                  <label class="stack">Pattern scale<input id="svgScale" type="number" step="0.05" min="0.01" value="1" /></label>
+                  <div id="scaleControl" class="shape-field" hidden>
+                    <label for="svgScale" class="shape-label">Scale</label>
+                    <div class="rotation-control">
+                      <input id="svgScaleRange" type="range" min="0.1" max="2" step="0.01" value="1" aria-label="Scale" />
+                      <input id="svgScale" type="number" step="any" min="0.01" value="1" />
+                    </div>
+                  </div>
+              </div>
+            </section>
+            <section id="cutSettingsSection" class="section" aria-labelledby="cutSettingsTitle" hidden>
+              <div class="section-header">${regionIcon('<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="m8.2 8.2 11.3 11.3M8.2 15.8 19.5 4.5"/>')}<h2 id="cutSettingsTitle">Cut settings</h2></div>
+              <div class="stack">
                   <div class="shape-field">
                     <label for="clearance" class="shape-label">Cut width (mm) <span title="Material removed along the cut. Use 0 to keep all material." aria-label="Material removed along the cut. Use 0 to keep all material.">ⓘ</span></label>
                     <div class="rotation-control">
@@ -430,14 +462,12 @@ export class ZKnifeApp extends HTMLElement {
                       <input id="clearance" type="number" step="0.05" min="0" value="0.1" />
                     </div>
                   </div>
-                </section>
               </div>
             </section>
           </div>
           <footer class="action-bar">
             <button id="cut" class="primary" disabled hidden>Cut model</button>
             <progress id="progress" class="progress" aria-label="Current work progress" hidden></progress>
-            <div id="status" class="status" role="status" aria-live="polite">Load a model to get started.</div>
           </footer>
         </aside>
       </div>
@@ -494,6 +524,9 @@ export class ZKnifeApp extends HTMLElement {
   connectedCallback() {
     window.addEventListener('pagehide', this.handlePageHide);
     this.viewport = this.shadowRoot.querySelector('zknife-viewport');
+    this.handleChooseModel ??= () => this.shadowRoot.querySelector('#stl').click();
+    this.viewport.removeEventListener('choosemodel', this.handleChooseModel);
+    this.viewport.addEventListener('choosemodel', this.handleChooseModel);
     this.layout = this.shadowRoot.querySelector('.layout');
     this.sidebar = this.shadowRoot.querySelector('#sidebar');
     this.sidebarResizer = this.shadowRoot.querySelector('.sidebar-resizer');
@@ -516,6 +549,15 @@ export class ZKnifeApp extends HTMLElement {
     this.sidebarResizeObserver.observe(this.layout);
     this.sidebarResizeObserver.observe(this.sidebar);
     this.status = this.shadowRoot.querySelector('#status');
+    this.statusPanel = this.shadowRoot.querySelector('#statusPanel');
+    this.shadowRoot.querySelector('#dismissStatus').addEventListener('click', () => { this.statusPanel.hidden = true; });
+    this.shadowRoot.querySelector('#toggleResults').addEventListener('click', (event) => {
+      const button = event.currentTarget;
+      const expanded = button.getAttribute('aria-expanded') !== 'true';
+      button.setAttribute('aria-expanded', String(expanded));
+      button.setAttribute('aria-label', expanded ? 'Collapse cut regions' : 'Expand cut regions');
+      button.textContent = expanded ? '−' : '+';
+    });
     this.pieceList = this.shadowRoot.querySelector('#pieces');
     this.handlePieceListClick = this.handlePieceListClick ?? ((event) => {
       const button = event.target.closest('button');
@@ -572,12 +614,22 @@ export class ZKnifeApp extends HTMLElement {
     this.svgOffsetXInput = this.shadowRoot.querySelector('#svgOffsetX');
     this.svgOffsetYInput = this.shadowRoot.querySelector('#svgOffsetY');
     this.svgScaleInput = this.shadowRoot.querySelector('#svgScale');
+    this.svgScaleRange = this.shadowRoot.querySelector('#svgScaleRange');
+    this.svgScaleRange.disabled = true;
+    this.svgScaleRange.addEventListener('input', () => {
+      this.svgScaleInput.value = this.svgScaleRange.value;
+      this.applySvgTransformFromControls({ dragging: true });
+    });
+    this.svgScaleRange.addEventListener('change', () => this.applySvgTransformFromControls());
     this.fitToBedInput = this.shadowRoot.querySelector('#fitToBed');
     this.svgScaleInput.disabled = true;
     this.viewport.allowPatternScale = false;
     this.fitToBedInput.addEventListener('change', () => {
       const fit = this.fitToBedInput.checked;
+      this.shadowRoot.querySelector('#bedDimensions').hidden = !fit;
+      this.shadowRoot.querySelector('#scaleControl').hidden = fit;
       this.svgScaleInput.disabled = fit;
+      this.svgScaleRange.disabled = fit;
       this.viewport.allowPatternScale = !fit;
       this.applySvgTransform({ ...this.state.svgTransform, scale: fit ? 1 : this.state.svgTransform.scale });
     });
@@ -658,6 +710,32 @@ export class ZKnifeApp extends HTMLElement {
       event.target.value = '';
       this.loadModelFile(file);
     });
+    for (const target of [this.shadowRoot.querySelector('.file-card'), this.shadowRoot.querySelector('.viewport-area')]) {
+      target.addEventListener('dragover', (event) => {
+        if (!event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+        target.classList.add('drag-over');
+        if (target === this.viewport.parentElement) this.viewport.setAttribute('drag-over', '');
+      });
+      target.addEventListener('dragleave', (event) => {
+        if (!target.contains(event.relatedTarget)) {
+          target.classList.remove('drag-over');
+          if (target === this.viewport.parentElement) this.viewport.removeAttribute('drag-over');
+        }
+      });
+      target.addEventListener('drop', (event) => {
+        event.preventDefault();
+        target.classList.remove('drag-over');
+        if (target === this.viewport.parentElement) this.viewport.removeAttribute('drag-over');
+        const files = event.dataTransfer.files;
+        if (files.length !== 1 || !/\.(stl|obj)$/i.test(files[0].name)) {
+          this.setStatus('Drop one STL or OBJ model file.', 'error');
+          return;
+        }
+        this.loadModelFile(files[0]);
+      });
+    }
     this.svgInput.addEventListener('change', (event) => this.loadSvgFile(event.target.files?.[0]));
     for (const input of [this.svgOffsetXInput, this.svgOffsetYInput, this.svgScaleInput]) {
       input.addEventListener('change', () => this.applySvgTransformFromControls());
@@ -722,7 +800,7 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   sidebarWidthLimit() {
-    return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, this.layout.clientWidth - MIN_WORKSPACE_WIDTH));
+    return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, this.layout.clientWidth - MIN_WORKSPACE_WIDTH - 32));
   }
 
   updateSidebarSeparator() {
@@ -900,8 +978,11 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   setStatus(message, kind = '') {
+    if (kind !== 'warning' && kind !== 'error') return;
+    this.statusPanel.dataset.kind = kind;
     this.status.className = `status ${kind}`.trim();
     this.status.textContent = message;
+    this.statusPanel.hidden = !message;
   }
 
   setProgress(message, fraction, count = '') {
@@ -928,6 +1009,7 @@ export class ZKnifeApp extends HTMLElement {
     this.svgOffsetXInput.value = String(offsetX);
     this.svgOffsetYInput.value = String(offsetY);
     this.svgScaleInput.value = String(scale);
+    this.svgScaleRange.value = String(scale);
   }
 
   readSvgTransformControls() {
@@ -991,9 +1073,9 @@ export class ZKnifeApp extends HTMLElement {
     }
   }
 
-  applySvgTransformFromControls() {
+  applySvgTransformFromControls(options) {
     try {
-      this.applySvgTransform(this.readSvgTransformControls());
+      this.applySvgTransform(this.readSvgTransformControls(), options);
     } catch (error) {
       this.invalidateInputs();
       this.reportError(error);
@@ -1165,7 +1247,10 @@ export class ZKnifeApp extends HTMLElement {
     this.generatedOptions.hidden = custom;
     this.svgOptions.hidden = !custom;
     this.shadowRoot.querySelector('#bedFitOptions').hidden = custom;
+    this.shadowRoot.querySelector('#bedDimensions').hidden = !this.fitToBedInput.checked;
+    this.shadowRoot.querySelector('#scaleControl').hidden = !custom && this.fitToBedInput.checked;
     this.svgScaleInput.disabled = !custom && this.fitToBedInput.checked;
+    this.svgScaleRange.disabled = this.svgScaleInput.disabled;
     this.viewport.allowPatternScale = custom || !this.fitToBedInput.checked;
     this.invalidateInputs({ replacement: true });
     this.state.svgText = '';
@@ -1390,15 +1475,10 @@ export class ZKnifeApp extends HTMLElement {
       this.renderPieces();
       if (!previewSucceeded) return;
       if (result.pieces.length) this.animateDefaultSpacing();
-      const outcome = result.status === 'removed-all'
-        ? 'All material removed. No regions to download.'
-        : result.status === 'unchanged'
-          ? `Unchanged: ${result.pieces.length} cut region(s). No new separation or material removal.`
-          : `Cut: ${result.pieces.length} cut region(s).`;
       const notable = result.cut.pathReports.filter(({ outcome }) => outcome !== 'cut');
       const pathText = notable.length ? `\n${notable.length} ${notable.length === 1 ? 'path has' : 'paths have'} no confirmed cut.` : '';
       const warnings = result.warnings.map((warning) => `\nWarning: ${warning}`).join('');
-      this.setStatus(`${outcome}${pathText}${warnings}`, result.warnings.length ? 'warning' : 'ok');
+      if (pathText || warnings) this.setStatus(`${pathText}${warnings}`.trim(), 'warning');
     } catch (error) {
       if (!this.isCurrent(request)) return;
       visualAllowed = false;
@@ -1516,11 +1596,17 @@ export class ZKnifeApp extends HTMLElement {
     const canExport = this.hasCurrentExports();
     const hasSelected = this.state.selectedPieceIndex !== null;
     const hasModel = Boolean(this.state.sourceFile);
+    this.viewport.toggleAttribute('has-model', hasModel);
+    this.viewport.toggleAttribute('cutting', this.state.isCutting);
     this.patternSection.hidden = !hasModel;
+    this.shadowRoot.querySelector('#printBedSection').hidden = !hasModel;
+    this.shadowRoot.querySelector('#cutSettingsSection').hidden = !hasModel;
     this.advancedSection.hidden = !hasModel;
+    this.piecesSection.hidden = !this.state.cutResult || this.state.showingSource;
     this.cutButton.hidden = !hasModel;
     this.cutButton.disabled = !canCut;
     this.cutButton.textContent = this.state.isCutting ? 'Cutting…' : this.state.isPreparing ? 'Preparing…' : 'Cut model';
+    this.viewSourceButton.parentElement.hidden = !this.state.cutResult || this.state.isCutting;
     this.viewSourceButton.disabled = !this.state.sourceFile || busy;
     this.viewRegionsButton.disabled = !this.state.cutResult || busy;
     this.viewSourceButton.setAttribute('aria-pressed', String(this.state.showingSource));
@@ -1543,7 +1629,6 @@ export class ZKnifeApp extends HTMLElement {
   }
 
   renderPieces() {
-    this.piecesSection.hidden = !this.state.cutResult;
     this.piecesCount.textContent = `${this.state.pieceMetadata.length} ${this.state.pieceMetadata.length === 1 ? 'region' : 'regions'}`;
     if (this.state.pieceMetadata.length === 0) {
       this.pieceList.innerHTML = '<li><span class="hint">No regions to display</span></li>';

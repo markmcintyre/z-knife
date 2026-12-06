@@ -622,9 +622,9 @@ test('laser cut spawns dust ahead and lights it as the beam approaches', async (
   } finally { viewport.remove(); }
 });
 
-async function laserTestApp() {
+async function laserTestApp({ visible = false } = {}) {
   const app = document.createElement('zknife-app');
-  app.style.cssText = 'position:fixed;left:-1500px;width:800px;height:600px';
+  app.style.cssText = `position:fixed;left:${visible ? '0' : '-1500px'};top:0;width:800px;height:600px`;
   document.body.append(app);
   const waitFor = async predicate => {
     const deadline = performance.now() + 30000;
@@ -702,6 +702,53 @@ test('pattern icon choices and rotation control update the cut preview', async (
     svg.click();
     check(!app.svgOptions.hidden && app.generatedOptions.hidden && svg.getAttribute('aria-pressed') === 'true',
       'SVG choice did not reveal file input');
+  } finally { app.remove(); }
+});
+
+test('workspace groups keep pattern transforms and SVG selection accessible', async () => {
+  const { app, waitFor } = await laserTestApp({ visible: true });
+  try {
+    const headings = [...app.shadowRoot.querySelectorAll('#modelTitle, #patternTitle, #slicingSettingsTitle')];
+    check(headings.map(heading => heading.textContent.trim()).join(',') === 'Model,Pattern,Print bed',
+      'workspace headings are missing or out of order');
+    check(headings.every(heading => heading.getClientRects().length), 'workspace headings are not visible');
+
+    check(app.fitToBedInput.checked && app.svgScaleInput.disabled, 'bed fit should initially lock scale');
+    const beforeFreeScale = app.preparedCut;
+    app.fitToBedInput.click();
+    await waitFor(() => app.preparedCut && app.preparedCut !== beforeFreeScale && !app.state.isPreparing);
+    check(!app.svgScaleInput.disabled, 'disabling bed fit did not enable scale');
+
+    const beforeTransform = app.preparedCut;
+    for (const [input, value] of [[app.svgOffsetXInput, '13'], [app.svgOffsetYInput, '-7'], [app.svgScaleInput, '0.7']]) {
+      input.value = value;
+    }
+    app.svgScaleInput.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => app.preparedCut && app.preparedCut !== beforeTransform && !app.state.isPreparing);
+    const transform = app.preparedCut.svgTransform;
+    check(transform.offsetX === 13 && transform.offsetY === -7 && transform.scale === 0.7,
+      'prepared cut did not use the edited offsets and scale');
+    check(app.state.svgTransform.offsetX === 13 && app.state.svgTransform.offsetY === -7 &&
+      app.state.svgTransform.scale === 0.7, 'edited transform was not retained');
+
+    const beforeFit = app.preparedCut;
+    app.fitToBedInput.click();
+    await waitFor(() => app.preparedCut && app.preparedCut !== beforeFit && !app.state.isPreparing);
+    check(app.svgScaleInput.disabled && app.state.svgTransform.scale === 1 && Number(app.svgScaleInput.value) === 1,
+      'enabling bed fit did not reset and disable scale');
+    check(!app.viewport.overlayHandles.some(handle => handle.kind === 'scale'), 'bed fit did not lock the scale handle');
+
+    const svgChoice = app.patternShapePicker.querySelector('[data-shape="svg"]');
+    const svgInput = app.svgInput;
+    let inputClicks = 0;
+    svgInput.addEventListener('click', event => { inputClicks++; event.preventDefault(); });
+    svgChoice.click();
+    check(inputClicks === 1 && app.shadowRoot.querySelector('#svg') === svgInput,
+      'SVG choice did not activate the original file input');
+    check(app.svgOptions.querySelectorAll('input[type="file"]').length === 1 &&
+      !app.svgOptions.querySelector('button'), 'SVG selection added a second picker button');
+    check(!app.svgOptions.hidden && app.generatedOptions.hidden && !app.advancedSection.hidden,
+      'SVG selection did not keep the expected pattern controls visible');
   } finally { app.remove(); }
 });
 
