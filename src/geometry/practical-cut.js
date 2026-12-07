@@ -137,12 +137,20 @@ export async function runDirectCut({ file, spec, modelTransform, resourceBudget,
     });
     if (!spec.bounds.min.every((v,i)=>v===sourceBounds.min[i]) || !spec.bounds.max.every((v,i)=>v===sourceBounds.max[i])) fail('PARTITION_FAILED','Prepared bounds do not match the source mesh');
     const provenSeams=await phase('constructing-caps',()=>caps.finish(writer));
+    const capWarnings=caps.warnings();
     seamEdges+=provenSeams.length;
     for(const seam of provenSeams)for(const id of spec.graph.edges[seam.sheetId].pathIds??[])touchedPaths.add(id);
     const outputs=await phase('serializing',()=>writer.finish()); finishedWriter=true;
     const sourceVolume = diagnostics ? sourceVolume6 / 6 : null;
     const diagnosticsResult = diagnostics ? await phase('exhaustive-diagnostics',()=>diagnosePracticalOutputs({outputs,workspace,ledger,signal,onProgress:event=>progress({...event,stage:event.stage ?? 'exhaustive-diagnostics'}),spec,index,sourceVolume})) : null;
     const resultPieces=outputs.map((piece,i)=>({index:i+1,regionId:piece.region,byteLength:piece.size,metadata:diagnosticsResult?.outputs[i] ?? {bounds:piece.bounds,triangles:piece.count,vertices:null,volume:null,surfaceArea:null,physicalComponents:null,boundaryShells:null}}));
+    const pieceIndexes=new Map(resultPieces.map(piece=>[piece.regionId,piece.index]));
+    const warnings=spec.approximation?.distance ? [`Cut pattern shifted by ${spec.approximation.distance} mm to avoid coincident STL boundaries.`] : [];
+    for(const warning of capWarnings) {
+      const index=pieceIndexes.get(warning.region);
+      const region=index === undefined ? `Cut region ID ${warning.region} (no output piece)` : `Region ${index}`;
+      warnings.push(`${region} may be cracked (sheet ${warning.sheetId}: ${warning.reason}).`);
+    }
     const cutIds=new Set(spec.graph.edges.filter(edge=>edge.knife).flatMap(edge=>edge.pathIds)), pathReports=spec.paths.map(path=>({id:path.id,outcome:!cutIds.has(path.id)?'outside':touchedPaths.has(path.id)?'cut':'not-evaluated'}));
     const status=!outputs.length?'removed-all':seamEdges||removedTriangles?'cut':'unchanged';
     const files=await phase('publishing',async()=>{gpu?.assertAvailable();const handles=await Promise.all(outputs.map(piece=>workspace.fileHandle(piece.name)));check();gpu?.assertAvailable();await workspace.retainFiles(outputs.map(piece=>piece.name));check();gpu?.assertAvailable();await workspace.close();closed=true;check();const snapshots=await Promise.all(handles.map(handle=>handle.getFile()));check();gpu?.assertAvailable();return snapshots});
@@ -150,7 +158,7 @@ export async function runDirectCut({ file, spec, modelTransform, resourceBudget,
     const numericalCleanup = { ...splitter.stats(), ...caps.stats() };
     caps.dispose(); caps=null; splitter.dispose(); splitter=null; index.dispose(); index=null; gpu?.dispose();gpu=null;writer.release();writer=null;
     ledger.release(batchKey); published=true;
-    const result={revision:spec.revision,modelId:spec.modelId,status,input:{bounds:sourceBounds,triangles:sourceVisits,vertices:null,volume:diagnosticsResult?.sourceVolume??null,surfaceArea:null,physicalComponents:null,boundaryShells:null},bounds:sourceBounds,svg:{viewBox:spec.viewBox,transform:spec.svgTransform,pathCount:spec.paths.length,tolerance:spec.tolerance,constructionTolerance:spec.constructionTolerance,approximation:spec.approximation},cut:{mode:spec.clearance?'clearance':'zero-clearance',clearance:spec.clearance,exportable:outputs.length>0,outputVolume:diagnosticsResult?.outputVolume??null,removedVolume:diagnosticsResult?.removedVolume??null,volumeDelta:diagnosticsResult?.volumeDelta??null,outputStlByteLength:outputs.reduce((n,p)=>n+p.size,0),pathReports,validation:{mode:diagnostics?'passed':'not-run',localSeams:'passed'}},warnings:spec.approximation?.distance ? [`Cut pattern shifted by ${spec.approximation.distance} mm to avoid coincident STL boundaries.`] : [],pieces:resultPieces,counts:{sourceVisits,candidateTriangles,splitTriangles,singleBoundaryTriangles,gpuSimpleTriangles,removedTriangles,seamEdges,outputFacets:outputs.reduce((n,p)=>n+p.count,0)},timing:{...timing,totalMs:performance.now()-started},resources:ledger.report(),classifier:selected};
+    const result={revision:spec.revision,modelId:spec.modelId,status,input:{bounds:sourceBounds,triangles:sourceVisits,vertices:null,volume:diagnosticsResult?.sourceVolume??null,surfaceArea:null,physicalComponents:null,boundaryShells:null},bounds:sourceBounds,svg:{viewBox:spec.viewBox,transform:spec.svgTransform,pathCount:spec.paths.length,tolerance:spec.tolerance,constructionTolerance:spec.constructionTolerance,approximation:spec.approximation},cut:{mode:spec.clearance?'clearance':'zero-clearance',clearance:spec.clearance,exportable:outputs.length>0,outputVolume:diagnosticsResult?.outputVolume??null,removedVolume:diagnosticsResult?.removedVolume??null,volumeDelta:diagnosticsResult?.volumeDelta??null,outputStlByteLength:outputs.reduce((n,p)=>n+p.size,0),pathReports,validation:{mode:diagnostics?'passed':'not-run',localSeams:capWarnings.length?'incomplete':'passed'}},warnings,pieces:resultPieces,counts:{sourceVisits,candidateTriangles,splitTriangles,singleBoundaryTriangles,gpuSimpleTriangles,removedTriangles,seamEdges,outputFacets:outputs.reduce((n,p)=>n+p.count,0)},timing:{...timing,totalMs:performance.now()-started},resources:ledger.report(),classifier:selected};
     result.batchTriangles = batchTriangles;
     Object.assign(result.counts, numericalCleanup);
     if(profiler)result.profile=profiler.snapshot();

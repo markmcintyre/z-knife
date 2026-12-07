@@ -207,10 +207,12 @@ export function createPracticalFacetSplitter({ spec, index, ledger = new Resourc
             // onto a different incident edge, collapsing the intervening
             // retained sliver. Make this decision from the shared source edge
             // and unrounded hit, so both incident facets use the same vertex.
+            const roundedSheetPoint = sheetIntersection(point, a, b);
             const nearby = [tri[h.sourceEdge], tri[(h.sourceEdge + 1) % 3]].filter(candidate => {
               const along = (((candidate[0] - a[0]) / scale) * dx + ((candidate[1] - a[1]) / scale) * dy) / len2;
               return along >= 0 && along <= 1 &&
-                point.every((v, i) => Math.abs(v - candidate[i]) <= floatUlp(candidate[i])) &&
+                point.every((v, i) => Math.abs(v - candidate[i]) <= floatUlp(candidate[i]) ||
+                  Math.abs(roundedSheetPoint[i] - candidate[i]) <= floatUlp(candidate[i])) &&
                 Math.hypot(...point.map((v, i) => v - candidate[i])) <= requested;
             });
             if (nearby.length === 1) {

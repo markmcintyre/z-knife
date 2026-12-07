@@ -23,7 +23,7 @@ Choose a square, maximum-area rectangle, equilateral triangle, isosceles right t
 
 Model decoding runs in a worker and reads the selected file in bounded batches. The viewport displays every source triangle in non-indexed float32 chunks, so preview memory and rendering cost grow with model size. Cutting reads the original file, not the preview, and writes operation-scoped files in browser private storage.
 
-Cut walls are triangulated using the same float32-representable boundary coordinates as the source fragments. Every cut checks local seam closure and STL structure before publication. Global mesh validation and volume measurements are not performed during normal cuts.
+Cut walls use the same float32-representable boundary coordinates as the source fragments. If a wall cannot be constructed, the cut continues without that wall and warns which regions may be cracked. Global mesh validation and volume measurements are not performed during normal cuts.
 
 The measured default uses CPU classification with batches up to 1,048,576 triangles. Internal benchmark options also provide conservative WebGPU classification and simple clipping; ambiguous boundaries use the CPU. On the measured Apple M2, WebGPU did not improve both zero-width and clearance cuts by 5%, so it is not selected automatically. This result is device-specific.
 
@@ -59,7 +59,7 @@ The documents [geometry strategy](docs/geometry-strategy.md) and [implementation
 
 ## Limits and verification
 
-The default path checks structural input validity, finite vertices, affected geometry, local seam closure and serialized STL structure. It is not a global proof that the input or output is watertight, nonintersecting, or physically connected. Exhaustive diagnostics validate each output and cross-region geometry, but are not a repair operation. Some valid geometry with ambiguous finite endpoints, junctions or coplanar ownership can be rejected. Features smaller than float32 precision may merge during STL serialization.
+The default path checks structural input validity, finite vertices, affected geometry, local seam closure and serialized STL structure. When a cap cannot be constructed, the affected regions are exported with a warning and may have open or missing walls. This is not a global proof that output is watertight, nonintersecting, or physically connected. Exhaustive diagnostics validate each output and cross-region geometry, but are not a repair operation. Some valid geometry with ambiguous finite endpoints, junctions or coplanar ownership can still be rejected. Features smaller than float32 precision may merge during STL serialization.
 
 The default resource contract is a **2 GiB estimated worker budget**, not a measured browser or device memory ceiling. Requested GPU buffer capacity and temporary-file bytes are reported separately from estimated worker memory. Exceeding a reservation fails `RESOURCE_LIMIT` without publishing partial results. Cut-region previews are not subject to a fixed size limit, but large models require sufficient browser and GPU memory.
 

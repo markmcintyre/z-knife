@@ -13,6 +13,13 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
   const reservation = Symbol('practical-cap-seams'), groups = new Map(), contacts = new Map(), boundaries = new Map();
   let count = 0, state = 'open';
   const counters = { roundedSeamEndpoints: 0, removedCollapsedSeamEdges: 0, removedDegenerateCapTriangles: 0 };
+  const capWarnings = [];
+  const warn = (group, reason) => {
+    if (!capWarnings.some(item => item.region === group.region && item.sheetId === group.sheetId)) {
+      capWarnings.push({ region: group.region, sheetId: group.sheetId, reason });
+    }
+    groups.delete(`${group.sheetId}:${group.region}`);
+  };
   const canonical = point => {
     const result = point.map(value => Math.fround(value) || 0);
     if (!result.every(Number.isFinite)) fail('PRECISION_LIMIT', 'Source seam endpoint cannot be represented as float32');
@@ -70,26 +77,40 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
     for (const [id, candidates] of contacts) {
       const matches = boundaries.get(id);
       if (!matches) continue;
-      if (candidates.length !== 1 || matches.length !== 1 || candidates[0].facet === matches[0].facet) fail('PARTITION_FAILED', 'Ambiguous collapsed seam ownership');
+      if (candidates.length !== 1 || matches.length !== 1 || candidates[0].facet === matches[0].facet) {
+        for (const candidate of candidates) warn(candidate, 'Ambiguous collapsed seam ownership');
+        continue;
+      }
       proven.push(candidates[0]);
     }
     const pending = new Map();
     const seamKey = (sheet, region, from, to) => `${sheet}:${region}:${key(from)}/${key(to)}`;
     for (const candidate of proven) {
       const id = seamKey(candidate.sheetId, candidate.region, candidate.from, candidate.to);
-      if (pending.has(id)) fail('PARTITION_FAILED', 'Ambiguous collapsed seam ownership');
+      if (pending.has(id)) {
+        warn(candidate, 'Ambiguous collapsed seam ownership');
+        pending.delete(id);
+        continue;
+      }
       pending.set(id, candidate);
     }
     if (pending.size) for (const group of groups.values()) for (const edge of group.edges) {
       pending.delete(seamKey(group.sheetId, group.region, edge.from, edge.to));
     }
-    const additional = [...pending.values()];
+    const additional = [...pending.values()].filter(candidate =>
+      !capWarnings.some(item => item.region === candidate.region && item.sheetId === candidate.sheetId));
     if (additional.length) add(additional);
     state = 'finishing';
     // Coincident opposite boundaries in one region may be a real finite slit;
     // they cannot be discarded without proving both sides close independently.
-    const junctions = new Map();
+    let junctions;
+    for (;;) {
+      junctions = new Map();
+      let currentGroup, currentJunction;
+      try {
     for (const group of groups.values()) {
+      currentGroup = group;
+      group.cancelledJunctionSource = undefined;
       check();
       const sheet = spec.graph.edges[group.sheetId], a = spec.graph.points[sheet.a], b = spec.graph.points[sheet.b];
       if (!a || !b) fail('PARTITION_FAILED', 'Missing sheet endpoints', sheetDetails(group.sheetId));
@@ -181,6 +202,7 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
     // balanced within this sheet. Include those endpoints in the shared
     // subdivision, so the other sheet can meet the actual source edge.
     for (const group of groups.values()) {
+      currentGroup = group;
       group.junctionSource = new Map();
       const sheet = spec.graph.edges[group.sheetId];
       for (const projected of group.projected) {
@@ -209,6 +231,7 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
     // wall boundary must be paired by an oppositely directed incident wall.
     for (const junction of junctions.values()) junction.sorted = [...junction.heights].sort((a,b) => a-b);
     for (const group of groups.values()) {
+      currentGroup = group;
       check();
       const byJunction = new Map();
       for (const item of group.imbalance.values()) if (item.value) {
@@ -260,10 +283,25 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
     for (const group of groups.values()) if (group.cancelledJunctionSource) {
       group.projected = group.projected.filter(edge => !group.cancelledJunctionSource.has(edge));
     }
+    currentGroup = undefined;
     for (const junction of junctions.values()) for (const [segment, value] of junction.edges) {
+      currentJunction = junction;
       if (value.count !== 2 || value.sum !== 0) fail('PARTITION_FAILED', 'Unmatched finite sheet junction boundary', { vertexId: junction.vertex, region: junction.region, segment, value, point: spec.graph.points[junction.vertex] });
     }
+      break;
+      } catch (error) {
+        if (!(error instanceof GeometryError) || error.code !== 'PARTITION_FAILED') throw error;
+        const affected = currentGroup ? [currentGroup] : [...groups.values()].filter(group => {
+          const sheet = spec.graph.edges[group.sheetId];
+          return group.region === currentJunction?.region && (sheet.a === currentJunction.vertex || sheet.b === currentJunction.vertex);
+        });
+        if (!affected.length) throw error;
+        for (const group of affected) warn(group, error.message);
+      }
+    }
     for (const group of groups.values()) {
+      let output;
+      try {
       check();
       if (!group.projected.length) continue;
       // Source boundaries are already serialized vertices. Do not let the
@@ -317,11 +355,16 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
         }
       }
       if (reverse === undefined) fail('PARTITION_FAILED', 'Cap has no source boundary', sheetDetails(group.sheetId));
-      const output = new Float64Array(triangles.length * 9); let offset = 0;
+      output = new Float64Array(triangles.length * 9); let offset = 0;
       for (const triangle of triangles) {
         const points = triangle.map(p => group.points.get(key(p)));
         const order = reverse ? [0,2,1] : [0,1,2];
         for (const i of order) { output.set(points[i], offset); offset += 3; }
+      }
+      } catch (error) {
+        if (!(error instanceof GeometryError) || error.code !== 'PARTITION_FAILED') throw error;
+        warn(group, error.message);
+        continue;
       }
       if (output.length) await writer.writeTriangles(group.region, output);
     }
@@ -330,5 +373,6 @@ export function createPracticalCapCollector({ spec, ledger, signal }) {
   }
   function dispose() { groups.clear(); contacts.clear(); boundaries.clear(); ledger.release(reservation); state = 'disposed'; }
   function stats() { return { ...counters }; }
-  return { add, finish, dispose, stats };
+  function warnings() { return capWarnings.map(item => ({ ...item })); }
+  return { add, finish, dispose, stats, warnings };
 }

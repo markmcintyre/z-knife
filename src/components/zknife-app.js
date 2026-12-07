@@ -1445,7 +1445,7 @@ export class ZKnifeApp extends HTMLElement {
       if (!this.isCurrent(request)) return;
       if (!started) throw new Error('Cut animation was cancelled before it started.');
       if (result.revision !== request.revision || result.modelId !== request.modelId) throw new Error('Cut result identity does not match the applied inputs.');
-      if (result.pieces.length && (!result.cut.exportable || result.cut.validation?.localSeams !== 'passed')) throw new Error('Worker did not complete local seam checks.');
+      if (result.pieces.length && (!result.cut.exportable || !['passed', 'incomplete'].includes(result.cut.validation?.localSeams))) throw new Error('Worker did not complete local seam checks.');
       await this.viewport.finishCutAnimation();
       if (!this.isCurrent(request)) return;
       this.setProgress('Preparing region previews…');

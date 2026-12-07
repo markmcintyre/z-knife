@@ -10,6 +10,25 @@ function fixture({ points = [[0, -2], [0, 2]], clearance = 0, tolerance = 1e-5, 
   const index = { locate, gpuSnapshot: { clipSides: new Int32Array([0, 1]) } };
   return { ledger, splitter: createPracticalFacetSplitter({ spec, index, ledger }) };
 }
+test('connects adjacent seams when a sheet intersection rounds near a shared vertex', () => {
+  const points = [[46.43226461291807,173.75623156433207],[23.15349347822735,86.8786749518985]];
+  const spec = { constructionTolerance: 4.5e-7, tolerance: 0.05, clearance: 0.1,
+    bounds: { min: [-161,-226,0], max: [161,225,2] },
+    graph: { points, edges: [{ a: 0, b: 1, buffer: true }] } };
+  const [a,b] = points;
+  const index = { locate: (x,y) => (b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0]) > 0 ? -2 : 57,
+    gpuSnapshot: { clipSides: [-2,57] } };
+  const facets = [
+    [39.198089599609375,147.3043212890625,1.9751156568527222,39.39808654785156,147.3043212890625,1.9751156568527222,39.39808654785156,147.50433349609375,1.9751156568527222],
+    [39.39808654785156,147.50433349609375,1.9751156568527222,39.59808349609375,147.704345703125,1.9751156568527222,39.39808654785156,147.704345703125,1.9751156568527222],
+  ];
+  const splitter = createPracticalFacetSplitter({ spec, index });
+  const seams = facets.flatMap(facet => splitter.split(Float64Array.from(facet), [0]).seams);
+  assert.equal(seams.length, 2);
+  assert.deepEqual(seams[0].to, seams[1].from);
+  splitter.dispose();
+});
+
 
 test('preserves a sub-tolerance sheet crossing across adjacent skinny facets', () => {
   const a = [-0.07669622696614765, -0.1400245693734809], b = [111.25456897037036, 56.586088373082866];
